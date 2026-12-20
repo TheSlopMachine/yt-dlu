@@ -63,6 +63,7 @@ type progressRenderer struct {
 	style     terminalStyle
 	quiet     bool
 	disabled  bool
+	stopped   bool
 	label     string
 	lastPrint time.Time
 	lineShown bool
@@ -83,6 +84,13 @@ func (renderer *progressRenderer) SetLabel(label string) {
 	renderer.label = label
 }
 
+// Stop permanently suppresses any further progress updates from racing onto stderr.
+func (renderer *progressRenderer) Stop() {
+	renderer.mutex.Lock()
+	defer renderer.mutex.Unlock()
+	renderer.stopped = true
+}
+
 func (renderer *progressRenderer) Observe(event media.Event) {
 	if renderer.quiet || renderer.disabled || event.Kind != media.EventProgress {
 		return
@@ -93,6 +101,9 @@ func (renderer *progressRenderer) Observe(event media.Event) {
 	now := time.Now()
 	renderer.mutex.Lock()
 	defer renderer.mutex.Unlock()
+	if renderer.stopped {
+		return
+	}
 	if !renderer.lastPrint.IsZero() && now.Sub(renderer.lastPrint) < progressThrottleInterval && event.Progress.Percent < 100 {
 		return
 	}

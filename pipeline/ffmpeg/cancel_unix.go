@@ -3,6 +3,7 @@
 package ffmpeg
 
 import (
+	"context"
 	"io"
 	"os"
 	"os/exec"
@@ -23,7 +24,7 @@ func configureProcessGroup(command *exec.Cmd) {
 
 // prepareSecondStream passes the second stream directly via ExtraFiles (pipe:3)
 // so zero temporary files or network ports are created on Unix.
-func prepareSecondStream(audio io.ReadCloser) (string, []*os.File, func(), chan error, error) {
+func prepareSecondStream(ctx context.Context, audio io.ReadCloser) (string, []*os.File, func(), chan error, error) {
 	readPipe, writePipe, err := os.Pipe()
 	if err != nil {
 		return "", nil, nil, nil, media.Wrap(media.ErrExternalTool, "ffmpeg", "", "failed creating secondary pipe", err)
@@ -31,8 +32,7 @@ func prepareSecondStream(audio io.ReadCloser) (string, []*os.File, func(), chan 
 	done := make(chan error, 1)
 	go func() {
 		defer func() { _ = writePipe.Close() }()
-		_, copyErr := io.Copy(writePipe, audio)
-		done <- copyErr
+		done <- copyStreamWithCancel(ctx, writePipe, audio)
 	}()
 	cleanup := func() {
 		_ = writePipe.Close()

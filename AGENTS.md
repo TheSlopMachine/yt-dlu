@@ -29,6 +29,7 @@ Facts live in one owning file each. Read the owner before editing:
 | Testing, fuzzing, mutation, and CI | `docs/design/11-testing-mutation-and-ci.md` |
 | Roadmap and parity tiers | `docs/design/12-roadmap.md` |
 | Release history | `docs/CHANGELOG.md` |
+| Open and fixed bugs | `docs/BUGS.md` |
 | Make targets | `Makefile` |
 | License (The Unlicense) | `LICENSE` |
 | Go module and version | `go.mod` |

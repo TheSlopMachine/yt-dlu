@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/TheSlopMachine/yt-dlu/media"
 	"github.com/TheSlopMachine/yt-dlu/pipeline"
@@ -163,15 +163,25 @@ func (adapter *Adapter) MuxStreams(ctx context.Context, video io.ReadCloser, aud
 		return nil, err
 	}
 
+	cmdCtx, cancel := context.WithCancel(ctx)
+	var stopped atomic.Bool
+
+	videoFeed := &cancelableReader{ctx: cmdCtx, stopped: &stopped, reader: video}
+	var audioFeed io.ReadCloser
+	if audio != nil {
+		audioFeed = &cancelableReader{ctx: cmdCtx, stopped: &stopped, reader: audio}
+	}
+
 	audioSpec := ""
 	var cleanupSecond func()
 	var secondWait chan error
 	var extraFiles []*os.File
 
-	if audio != nil {
+	if audioFeed != nil {
 		var setupErr error
-		audioSpec, extraFiles, cleanupSecond, secondWait, setupErr = prepareSecondStream(audio)
+		audioSpec, extraFiles, cleanupSecond, secondWait, setupErr = prepareSecondStream(cmdCtx, audioFeed)
 		if setupErr != nil {
+			cancel()
 			_ = video.Close()
 			_ = audio.Close()
 			return nil, setupErr
@@ -180,6 +190,8 @@ func (adapter *Adapter) MuxStreams(ctx context.Context, video io.ReadCloser, aud
 
 	arguments, err := BuildPipeMuxArguments("pipe:0", audioSpec, container)
 	if err != nil {
+		stopped.Store(true)
+		cancel()
 		if cleanupSecond != nil {
 			cleanupSecond()
 		}
@@ -187,13 +199,15 @@ func (adapter *Adapter) MuxStreams(ctx context.Context, video io.ReadCloser, aud
 		if audio != nil {
 			_ = audio.Close()
 		}
+		if secondWait != nil {
+			<-secondWait
+		}
 		return nil, err
 	}
 
-	cmdCtx, cancel := context.WithCancel(ctx)
 	command := exec.CommandContext(cmdCtx, binaryPath, arguments...)
 	configureProcessGroup(command)
-	command.Stdin = video
+	command.Stdin = videoFeed
 	if len(extraFiles) > 0 {
 		command.ExtraFiles = extraFiles
 	}
@@ -203,17 +217,33 @@ func (adapter *Adapter) MuxStreams(ctx context.Context, video io.ReadCloser, aud
 
 	stdoutPipe, err := command.StdoutPipe()
 	if err != nil {
+		stopped.Store(true)
 		cancel()
 		if cleanupSecond != nil {
 			cleanupSecond()
+		}
+		_ = video.Close()
+		if audio != nil {
+			_ = audio.Close()
+		}
+		if secondWait != nil {
+			<-secondWait
 		}
 		return nil, media.Wrap(media.ErrExternalTool, "ffmpeg", "", "failed creating ffmpeg stdout pipe", err)
 	}
 
 	if err := command.Start(); err != nil {
+		stopped.Store(true)
 		cancel()
 		if cleanupSecond != nil {
 			cleanupSecond()
+		}
+		_ = video.Close()
+		if audio != nil {
+			_ = audio.Close()
+		}
+		if secondWait != nil {
+			<-secondWait
 		}
 		return nil, media.Wrap(media.ErrExternalTool, "ffmpeg", "", "failed starting ffmpeg", err)
 	}
@@ -226,6 +256,7 @@ func (adapter *Adapter) MuxStreams(ctx context.Context, video io.ReadCloser, aud
 		stdout:     stdoutPipe,
 		command:    command,
 		cancel:     cancel,
+		stopped:    &stopped,
 		stderrRing: stderrRing,
 		video:      video,
 		audio:      audio,
@@ -238,6 +269,7 @@ type processStreamReader struct {
 	stdout     io.ReadCloser
 	command    *exec.Cmd
 	cancel     context.CancelFunc
+	stopped    *atomic.Bool
 	stderrRing *ringBuffer
 	video      io.ReadCloser
 	audio      io.ReadCloser
@@ -249,32 +281,44 @@ type processStreamReader struct {
 }
 
 func (reader *processStreamReader) Read(target []byte) (int, error) {
+	if reader.stopped.Load() {
+		return 0, io.EOF
+	}
 	count, err := reader.stdout.Read(target)
-	if errors.Is(err, io.EOF) {
-		waitErr := reader.wait()
-		if waitErr != nil {
-			return count, waitErr
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if waitErr := reader.shutdown(false); waitErr != nil {
+				return count, waitErr
+			}
+		} else {
+			_ = reader.shutdown(true)
 		}
 	}
 	return count, err
 }
 
-func (reader *processStreamReader) wait() error {
+func (reader *processStreamReader) shutdown(forceCancel bool) error {
 	reader.closeOnce.Do(func() {
-		_ = reader.stdout.Close()
-		err := reader.command.Wait()
+		reader.stopped.Store(true)
+		if forceCancel {
+			reader.cancel()
+		}
+		// Always close upstream feeds and secondary bridge before Wait so
+		// os/exec's stdin copy goroutine can never deadlock awaiting upstream EOF.
 		if reader.cleanup != nil {
 			reader.cleanup()
-		}
-		if reader.secondWait != nil {
-			<-reader.secondWait
 		}
 		_ = reader.video.Close()
 		if reader.audio != nil {
 			_ = reader.audio.Close()
 		}
+		_ = reader.stdout.Close()
+		err := reader.command.Wait()
 		reader.cancel()
-		if err != nil {
+		if reader.secondWait != nil {
+			<-reader.secondWait
+		}
+		if err != nil && !forceCancel {
 			tail := strings.TrimSpace(reader.stderrRing.String())
 			message := "ffmpeg exited with error"
 			if tail != "" {
@@ -287,12 +331,7 @@ func (reader *processStreamReader) wait() error {
 }
 
 func (reader *processStreamReader) Close() error {
-	reader.cancel()
-	_ = reader.video.Close()
-	if reader.audio != nil {
-		_ = reader.audio.Close()
-	}
-	return reader.wait()
+	return reader.shutdown(true)
 }
 
 // PipeMuxStage adapts Adapter.MuxStreams to pipeline.StreamStage.
@@ -423,20 +462,51 @@ func (stage FileMuxStage) RunFile(ctx context.Context, artifacts []pipeline.Arti
 	return result, nil
 }
 
-// copyStreamToListener accepts one local TCP connection and streams reader to it.
-func copyStreamToListener(listener net.Listener, reader io.ReadCloser, done chan<- error) {
-	defer func() {
-		_ = listener.Close()
-		_ = reader.Close()
-	}()
-	conn, err := listener.Accept()
-	if err != nil {
-		done <- err
-		return
+// cancelableReader halts upstream reads immediately when ctx is canceled or stopped is set.
+type cancelableReader struct {
+	ctx     context.Context
+	stopped *atomic.Bool
+	reader  io.ReadCloser
+}
+
+func (wrapper *cancelableReader) Read(target []byte) (int, error) {
+	if wrapper.stopped.Load() || wrapper.ctx.Err() != nil {
+		return 0, io.EOF
 	}
-	defer func() { _ = conn.Close() }()
-	_, copyErr := io.Copy(conn, reader)
-	done <- copyErr
+	count, err := wrapper.reader.Read(target)
+	if wrapper.stopped.Load() || wrapper.ctx.Err() != nil {
+		return 0, io.EOF
+	}
+	return count, err
+}
+
+func (wrapper *cancelableReader) Close() error {
+	return wrapper.reader.Close()
+}
+
+// copyStreamWithCancel pumps bytes from source to destination until EOF, error, or ctx cancel.
+func copyStreamWithCancel(ctx context.Context, destination io.Writer, source io.Reader) error {
+	buffer := make([]byte, 32<<10)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		readCount, readErr := source.Read(buffer)
+		if readCount > 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if _, writeErr := destination.Write(buffer[:readCount]); writeErr != nil {
+				return writeErr
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			return readErr
+		}
+	}
 }
 
 // ringBuffer retains only the last capacity bytes written, preventing deadlocks and bloat.

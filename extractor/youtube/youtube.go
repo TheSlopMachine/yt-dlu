@@ -26,6 +26,7 @@ const extractorName = "youtube"
 var (
 	videoIDPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 	playerIDPattern    = regexp.MustCompile(`/s/player/([A-Za-z0-9_-]+)/`)
+	playerPathPattern  = regexp.MustCompile(`/s/player/[A-Za-z0-9_-]+/[^"'\\\s<>]+\.js`)
 	shortPathPattern   = regexp.MustCompile(`^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})`)
 	handlePattern      = regexp.MustCompile(`^/(@[A-Za-z0-9_.-]+|channel/[A-Za-z0-9_-]+|c/[A-Za-z0-9_.-]+)`)
 	visitorDataPattern = regexp.MustCompile(`"VISITOR_DATA"\s*:\s*"([^"]+)"`)
@@ -794,11 +795,11 @@ func parseMIMEType(raw string) (media.Container, media.Codec, media.Codec) {
 }
 
 func extractPlayerURL(pageBytes []byte) string {
-	var raw string
-	match := playerIDPattern.Find(pageBytes)
-	if len(match) > 0 {
-		raw = string(match) + "base.js"
-		return "https://www.youtube.com" + raw
+	if fullPath := playerPathPattern.Find(pageBytes); len(fullPath) > 0 {
+		return "https://www.youtube.com" + string(fullPath)
+	}
+	if match := playerIDPattern.Find(pageBytes); len(match) > 0 {
+		return "https://www.youtube.com" + string(match) + "base.js"
 	}
 	return ""
 }

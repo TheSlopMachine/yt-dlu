@@ -280,6 +280,37 @@ func TestStreamBrokenPipeExitsZero(t *testing.T) {
 	if errorOutput.Len() != 0 {
 		t.Fatalf("expected silent stderr on broken pipe, got %q", errorOutput.String())
 	}
+
+	// Verify Stop permanently blocks trailing progress writes on TTY renderers.
+	var progressOut bytes.Buffer
+	renderer := newProgressRenderer(&progressOut, terminalStyle{isTTY: true, color: false, unicode: false}, false, false)
+	renderer.Observe(media.Event{Kind: media.EventProgress, Progress: media.Progress{Percent: 25, BytesDownloaded: 100, BytesTotal: 400}})
+	beforeStop := progressOut.Len()
+	if beforeStop == 0 {
+		t.Fatal("expected progress output before Stop")
+	}
+	renderer.Stop()
+	renderer.Observe(media.Event{Kind: media.EventProgress, Progress: media.Progress{Percent: 100, BytesDownloaded: 400, BytesTotal: 400}})
+	if progressOut.Len() != beforeStop {
+		t.Fatalf("expected no trailing progress output after Stop, got %d extra bytes", progressOut.Len()-beforeStop)
+	}
+}
+
+func TestIsBrokenPipeErrno109And232(t *testing.T) {
+	if !IsBrokenPipeError(io.ErrClosedPipe) {
+		t.Fatal("expected io.ErrClosedPipe to match")
+	}
+	if !IsBrokenPipeError(fmt.Errorf("wrapped: %w", syscall.EPIPE)) {
+		t.Fatal("expected wrapped syscall.EPIPE to match")
+	}
+	if isPlatformBrokenPipeError(syscall.Errno(109)) {
+		if !IsBrokenPipeError(fmt.Errorf("write stdout: %w", syscall.Errno(109))) {
+			t.Fatal("expected wrapped ERROR_BROKEN_PIPE (109) to match")
+		}
+		if !IsBrokenPipeError(fmt.Errorf("write stdout: %w", syscall.Errno(232))) {
+			t.Fatal("expected wrapped ERROR_NO_DATA (232) to match")
+		}
+	}
 }
 
 func TestTerminalHelpersAndErrorFormatting(t *testing.T) {

@@ -74,7 +74,7 @@ func IsBrokenPipeError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, syscall.EPIPE) || errors.Is(err, io.ErrClosedPipe)
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, io.ErrClosedPipe) || isPlatformBrokenPipeError(err)
 }
 
 // MergeBatchExitCode selects the highest-priority non-zero exit code for a

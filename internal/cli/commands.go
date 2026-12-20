@@ -688,26 +688,38 @@ func (runtime *commandRuntime) runStream(ctx context.Context, current *lifecycle
 		streamOptions = append(streamOptions, ytdlu.WithStreamContainer(media.NormalizeContainer(flags.container)))
 	}
 
-	stream, err := client.Open(runCtx, rawURL, streamOptions...)
+	streamCtx, cancelStream := context.WithCancel(runCtx)
+	defer cancelStream()
+
+	stream, err := client.Open(streamCtx, rawURL, streamOptions...)
 	if err != nil {
+		renderer.Stop()
 		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
 		return silentExitError(ExitCodeFor(err))
 	}
-	defer stream.Close()
+	defer func() {
+		renderer.Stop()
+		_ = stream.Close()
+	}()
 
 	if stream.Media() != nil {
 		renderer.SetLabel(stream.Media().Title)
 	}
 	_, copyErr := io.Copy(current.Output, stream)
-	renderer.Clear()
 	if copyErr != nil {
+		renderer.Stop()
+		cancelStream()
+		cancel()
+		_ = stream.Close()
+		renderer.Clear()
 		if IsBrokenPipeError(copyErr) {
-			cancel()
 			return nil
 		}
 		writeStructuredError(current.Errors, copyErr, flags.jsonOutput || flags.jsonlOutput)
 		return silentExitError(ExitCodeFor(copyErr))
 	}
+	renderer.Stop()
+	renderer.Clear()
 	return nil
 }
 

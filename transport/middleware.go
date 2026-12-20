@@ -439,36 +439,49 @@ func WithConditionalCache(store cache.Store, maxBodyBytes int64, timeToLive time
 				return response, nil
 			}
 
-			bodyBytes, readErr := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
-			_ = response.Body.Close()
+			originalBody := response.Body
+			bodyBytes, readErr := io.ReadAll(io.LimitReader(originalBody, maxBodyBytes+1))
 			if readErr != nil {
+				_ = originalBody.Close()
 				return nil, classifyTransportError(request.URL.String(), readErr)
 			}
+			if int64(len(bodyBytes)) > maxBodyBytes {
+				// Preserve unread bytes instead of truncating chunked responses larger than maxBodyBytes.
+				response.Body = &multiReadCloser{
+					Reader: io.MultiReader(bytes.NewReader(bodyBytes), originalBody),
+					Closer: originalBody,
+				}
+				return response, nil
+			}
+			_ = originalBody.Close()
 			response.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 			response.ContentLength = int64(len(bodyBytes))
 
-			if int64(len(bodyBytes)) <= maxBodyBytes {
-				payload := cachedHTTPResponse{
-					StatusCode:   response.StatusCode,
-					Status:       response.Status,
-					Header:       response.Header.Clone(),
-					ETag:         response.Header.Get("ETag"),
-					LastModified: response.Header.Get("Last-Modified"),
-					Body:         bodyBytes,
-				}
-				if encoded, marshalErr := json.Marshal(payload); marshalErr == nil {
-					now := nowFunction()
-					store.Set(cacheKey, cache.Entry{
-						Value:     encoded,
-						ETag:      payload.ETag,
-						StoredAt:  now,
-						ExpiresAt: now.Add(timeToLive),
-					})
-				}
+			payload := cachedHTTPResponse{
+				StatusCode:   response.StatusCode,
+				Status:       response.Status,
+				Header:       response.Header.Clone(),
+				ETag:         response.Header.Get("ETag"),
+				LastModified: response.Header.Get("Last-Modified"),
+				Body:         bodyBytes,
+			}
+			if encoded, marshalErr := json.Marshal(payload); marshalErr == nil {
+				now := nowFunction()
+				store.Set(cacheKey, cache.Entry{
+					Value:     encoded,
+					ETag:      payload.ETag,
+					StoredAt:  now,
+					ExpiresAt: now.Add(timeToLive),
+				})
 			}
 			return response, nil
 		})
 	}
+}
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 func isCacheableResponse(response *http.Response) bool {

@@ -338,11 +338,16 @@ func (stream *sequentialStreamReader) Read(target []byte) (int, error) {
 		count, err := readWithStall(stream.ctx, body, target, stream.request.StallTimeout)
 		if count > 0 {
 			stream.mutex.Lock()
-			stream.offset += int64(count)
-			stream.downloaded += int64(count)
+			closed := stream.closed
+			if !closed {
+				stream.offset += int64(count)
+				stream.downloaded += int64(count)
+			}
 			progress := buildProgress(stream.downloaded, stream.metadata.TotalBytes, time.Since(stream.startedAt).Seconds(), stream.retries+1)
 			stream.mutex.Unlock()
-			stream.request.emit(media.EventProgress, "", progress, nil)
+			if !closed && stream.ctx.Err() == nil {
+				stream.request.emit(media.EventProgress, "", progress, nil)
+			}
 			return count, nil
 		}
 		if err == nil {
@@ -631,7 +636,9 @@ func (reader *chunkedStreamReader) fetchChunkWithRetry(spec chunkSpec) ([]byte, 
 			if _, refreshErr := reader.refresher.refresh(reader.ctx, version); refreshErr != nil {
 				return nil, refreshErr
 			}
-			reader.request.emit(media.EventRefreshURL, "refreshed expired stream URL during chunk transfer", reader.Progress(), nil)
+			if reader.ctx.Err() == nil {
+				reader.request.emit(media.EventRefreshURL, "refreshed expired stream URL during chunk transfer", reader.Progress(), nil)
+			}
 			continue
 		}
 
