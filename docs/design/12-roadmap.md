@@ -15,7 +15,7 @@ flowchart LR
 
 ## Milestones
 
-### M0 — Foundation and Design (Current)
+### M0 — Foundation and Design
 
 **Scope:**
 - Initialize repository (`main`, Unlicense, `go.mod`, `Makefile`, `.editorconfig`, `.gitignore`, `.gitattributes`, `AGENTS.md`).
@@ -127,6 +127,38 @@ These budgets are hard engineering guardrails measured with Go benchmarks (`go t
 | URL match latency (1,000+ sites) | <= 50 µs | 200 µs | `BenchmarkRegistryMatch` per lookup |
 | Time-to-first-byte overhead | <= 20 ms | 50 ms | Local loopback `httptest` overhead beyond HTTP TTFB |
 | Binary size (`CGO_ENABLED=0`, stripped) | <= 18 MiB | 30 MiB | `yt-dlu` release binary on `linux/amd64` |
+
+## Implementation Status (2026-12-20)
+
+| Milestone | Status | Commit | Summary |
+|---|---|---|---|
+| **M0 — Foundation and Design** | Complete | `4abd762` | Repository skeleton, Unlicense, CI/mutation/release workflows, 13 design docs, `README.md` |
+| **M1 — Core Engine, HTTP, and CLI** | Complete | `b19a719` | `media`, `cache`, `template`, `format`, `transport`, `downloader`, `extractor`, `ytdlu`, `internal/cli`, `cmd/yt-dlu`, `ytdlutest` |
+| **M2 — HLS/DASH and Media Pipeline** | Complete | `b19a719` | `extract/manifest`, HLS/DASH/fMP4/ISM/MHTML/RTMP downloaders, `pipeline`, `pipeline/ffmpeg`, `pipeline/archive`, 7 fuzz targets |
+| **M3 — JS Solver, YouTube, and Tier 1** | Complete | `b19a719` | `challenge` (native + sandboxed `deno`/`node`/`quickjs`), `extractor/youtube`, Tier 1 site extractors |
+| **M4 — Broad Parity and Automation** | Complete | `638a3c6` | `transport/proxypool` (`proxypool/v2`), `extractor/lua` (`gopher-lua`), 12 Tier 2 extractors (29 built-in total), `internal/parity` + `cmd/yt-dlu-parity` |
+| **M5 — Stability and Packaging (`v1.0.0`)** | `v0.1.0` baseline verified | current | 12/12 cross-platform builds verified, docs & changelog synced; `v1.0.0` items remain below |
+
+### Measured Metrics vs Budgets (`638a3c6`)
+
+| Metric | Measured | Target | Hard Ceiling | Status |
+|---|---|---|---|---|
+| Binary size (`linux/amd64`, `CGO_ENABLED=0 -trimpath`) | `11.41 MiB` | `<= 18 MiB` | `30 MiB` | Pass |
+| Binary size (`windows/amd64`, `CGO_ENABLED=0 -trimpath`) | `11.80 MiB` | `<= 18 MiB` | `30 MiB` | Pass |
+| All 12 release targets | `10.38–11.80 MiB` | `<= 18 MiB` | `30 MiB` | Pass |
+| URL match latency (`BenchmarkRegistryMatch-12`) | `871.2 ns/op` (`360 B/op`, `4 allocs/op`) | `<= 50 µs` | `200 µs` | Pass |
+| Cold start (`yt-dlu version`, Windows 20-run median) | `19.58 ms` (`min 18.41`, `max 54.43`) | `<= 15 ms` | `30 ms` | Under ceiling |
+| Tested packages under `-race` | `51 / 51` pass (`53` total packages) | `100%` | `100%` | Pass |
+| Reference parity (`supportedsites.md`) | `118 / 1,735` (`6.80%`, 29 built-in) | Expand | — | Ongoing |
+| Local `gremlins` / `govulncheck` | Not installed locally (run in CI) | CI gate | CI gate | CI only |
+
+### Remaining Work for `v1.0.0`
+
+- Expand Tier 2, Tier 3, and long-tail extractor coverage (including curated `extractor/lua` recipes where churn is high).
+- Run scheduled `live-smoke.yml` verification against real upstream platforms and refresh cassettes as sites change.
+- Execute Gremlins mutation sweeps (`mutation.yml`, 75%/80% thresholds) and `govulncheck` in CI.
+- Freeze public `ytdlu` API, `media` JSON schema, CLI flags, exit codes, and released `lifecycle` configuration migrations.
+- Add `yt-dlu` to `TheSlopMachine/llm-packages/apps.json` and enable the `release.yml` dispatch hook.
 
 ## Open Design Decisions and Risks
 
