@@ -18,6 +18,9 @@ import (
 type cassetteTransport struct{ roundTripper http.RoundTripper }
 
 func (client cassetteTransport) Do(request *http.Request) (*http.Response, error) {
+	if request.Header.Get("User-Agent") == "" {
+		return nil, http.ErrAbortHandler
+	}
 	return client.roundTripper.RoundTrip(request)
 }
 func (client cassetteTransport) DoSpec(ctx context.Context, specification media.RequestSpec) (*http.Response, error) {
@@ -76,6 +79,9 @@ func TestWikimediaExtractCassette(t *testing.T) {
 	}
 	if item.Title != "Sample.webm" || item.Formats[0].Container != media.ContainerWebM || item.Uploader != "Uploader" {
 		t.Fatalf("unexpected item: %+v", item)
+	}
+	if len(item.Formats[0].Headers) == 0 || item.Formats[0].Headers[0].Name != "User-Agent" {
+		t.Fatalf("expected User-Agent header on media format, got %+v", item.Formats[0].Headers)
 	}
 	cassette.AssertAllUsed(t)
 }

@@ -95,10 +95,20 @@ func (downloader *HTTPDownloader) openInitialResponse(
 	request Request,
 	refresher *formatRefresher,
 ) (*http.Response, media.Format, error) {
+	forceRange := false
 	for attempt := 0; attempt <= request.MaxRetries; attempt++ {
 		version := refresher.currentVersion()
 		activeFormat := refresher.format()
-		httpRequest, err := buildRangeRequest(ctx, activeFormat, request.StartByte, request.EndByte, request.StartByte > 0 || request.EndByte > 0)
+		includeRange := forceRange || request.StartByte > 0 || request.EndByte > 0
+		probeEnd := request.EndByte
+		if forceRange && probeEnd == 0 {
+			chunkSize := request.ChunkBytes
+			if chunkSize <= 0 {
+				chunkSize = 1 << 20
+			}
+			probeEnd = request.StartByte + chunkSize - 1
+		}
+		httpRequest, err := buildRangeRequest(ctx, activeFormat, request.StartByte, probeEnd, includeRange)
 		if err != nil {
 			return nil, media.Format{}, err
 		}
@@ -113,6 +123,12 @@ func (downloader *HTTPDownloader) openInitialResponse(
 				continue
 			}
 			return nil, media.Format{}, err
+		}
+
+		if response.StatusCode == http.StatusForbidden && !forceRange && request.StartByte == 0 && request.EndByte == 0 {
+			_ = response.Body.Close()
+			forceRange = true
+			continue
 		}
 
 		if isExpiredURLStatus(response.StatusCode) && request.Refresh != nil {

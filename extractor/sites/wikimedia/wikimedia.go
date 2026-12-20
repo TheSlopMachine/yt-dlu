@@ -111,7 +111,10 @@ func (Wikimedia) Extract(
 	apiURL := "https://commons.wikimedia.org/w/api.php?" + query.Encode()
 
 	var payload apiResponse
-	if err := extractor.FetchJSON(ctx, dependencies, extractorName, apiURL, &payload, nil); err != nil {
+	headers := []media.Header{
+		{Name: "User-Agent", Value: "yt-dlu/0.1 (https://github.com/TheSlopMachine/yt-dlu)"},
+	}
+	if err := extractor.FetchJSON(ctx, dependencies, extractorName, apiURL, &payload, headers); err != nil {
 		return nil, err
 	}
 
@@ -148,6 +151,7 @@ func (Wikimedia) Extract(
 				Width:     info.Width,
 				Height:    info.Height,
 				SizeBytes: info.Size,
+				Headers:   headers,
 			}},
 			FetchedAt: time.Now().UTC(),
 		}

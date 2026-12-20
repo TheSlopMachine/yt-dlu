@@ -22,15 +22,15 @@ func DefaultClients() map[string]ClientProfile {
 		"android": {
 			Name:          "android",
 			ClientName:    "ANDROID",
-			ClientVersion: "19.44.38",
-			UserAgent:     "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
+			ClientVersion: "20.10.38",
+			UserAgent:     "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
 			AndroidSDK:    34,
 		},
 		"ios": {
 			Name:          "ios",
 			ClientName:    "IOS",
-			ClientVersion: "19.45.4",
-			UserAgent:     "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X;)",
+			ClientVersion: "20.10.4",
+			UserAgent:     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
 			DeviceModel:   "iPhone16,2",
 		},
 		"tv_embedded": {

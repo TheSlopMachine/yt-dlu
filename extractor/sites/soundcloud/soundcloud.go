@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TheSlopMachine/yt-dlu/extract/html"
 	"github.com/TheSlopMachine/yt-dlu/extract/jsonpath"
 	"github.com/TheSlopMachine/yt-dlu/extractor"
 	"github.com/TheSlopMachine/yt-dlu/media"
@@ -20,6 +21,7 @@ const extractorName = "soundcloud"
 var (
 	setPathPattern   = regexp.MustCompile(`^/([^/?#]+)/sets/([^/?#]+)`)
 	trackPathPattern = regexp.MustCompile(`^/([^/?#]+)/([^/?#]+)`)
+	clientIDPattern  = regexp.MustCompile(`client_id\s*:\s*["']([a-zA-Z0-9]{32})["']`)
 )
 
 // SoundCloud implements extractor.Extractor and extractor.CollectionExtractor.
@@ -97,7 +99,16 @@ func (SoundCloud) Extract(ctx context.Context, dependencies extractor.Dependenci
 	if sound == nil {
 		return nil, media.New(media.ErrNotFound, extractorName, target.URL, "no sound entry in hydration payload")
 	}
-	return parseSoundItem(sound, target.URL, target.RawURL)
+	item, err := parseSoundItem(sound, target.URL, target.RawURL)
+	if err != nil {
+		return nil, err
+	}
+	if trackAuth, _ := jsonpath.String(sound, "track_authorization"); trackAuth != "" {
+		if clientID := discoverClientID(ctx, dependencies, pageBytes); clientID != "" {
+			resolveTranscodings(ctx, dependencies, item, clientID, trackAuth)
+		}
+	}
+	return item, nil
 }
 
 // ExtractCollection lazily yields tracks from a SoundCloud playlist set page.
@@ -163,6 +174,54 @@ func findHydrationData(hydration any, hydratable string) any {
 		}
 	}
 	return nil
+}
+
+func discoverClientID(ctx context.Context, dependencies extractor.Dependencies, pageBytes []byte) string {
+	var scriptURLs []string
+	for _, tag := range html.ScanTags(pageBytes, "script") {
+		src, ok := html.Attr(tag, "src")
+		if !ok || !strings.HasPrefix(src, "https://") || !strings.Contains(src, "sndcdn.com/assets/") {
+			continue
+		}
+		scriptURLs = append(scriptURLs, src)
+	}
+	// SoundCloud places client_id in one of the last few bundle scripts.
+	for index := len(scriptURLs) - 1; index >= 0 && index >= len(scriptURLs)-6; index-- {
+		scriptBytes, _, err := extractor.FetchBytes(ctx, dependencies, extractorName, scriptURLs[index], nil)
+		if err != nil {
+			continue
+		}
+		if matches := clientIDPattern.FindSubmatch(scriptBytes); len(matches) >= 2 {
+			return string(matches[1])
+		}
+	}
+	return ""
+}
+
+func resolveTranscodings(
+	ctx context.Context,
+	dependencies extractor.Dependencies,
+	item *media.Media,
+	clientID string,
+	trackAuthorization string,
+) {
+	for index := range item.Formats {
+		parsed, err := url.Parse(item.Formats[index].URL)
+		if err != nil {
+			continue
+		}
+		query := parsed.Query()
+		query.Set("client_id", clientID)
+		query.Set("track_authorization", trackAuthorization)
+		parsed.RawQuery = query.Encode()
+
+		var resolved struct {
+			URL string `json:"url"`
+		}
+		if err := extractor.FetchJSON(ctx, dependencies, extractorName, parsed.String(), &resolved, nil); err == nil && resolved.URL != "" {
+			item.Formats[index].URL = resolved.URL
+		}
+	}
 }
 
 func parseSoundItem(sound any, webURL, rawURL string) (*media.Media, error) {

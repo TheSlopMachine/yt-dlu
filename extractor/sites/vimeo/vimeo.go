@@ -132,20 +132,22 @@ func (Vimeo) Extract(ctx context.Context, dependencies extractor.Dependencies, t
 	for cdn, entry := range payload.Request.Files.HLS.CDNs {
 		if entry.URL != "" {
 			formats = append(formats, media.Format{
-				ID:        "hls-" + cdn,
-				URL:       entry.URL,
-				Protocol:  media.ProtocolHLS,
-				Container: media.ContainerMP4,
+				ID:           "hls-" + cdn,
+				URL:          entry.URL,
+				Protocol:     media.ProtocolHLS,
+				Container:    media.ContainerMP4,
+				DRMProtected: strings.Contains(entry.URL, "/drm/"),
 			})
 		}
 	}
 	for cdn, entry := range payload.Request.Files.DASH.CDNs {
 		if entry.URL != "" {
 			formats = append(formats, media.Format{
-				ID:        "dash-" + cdn,
-				URL:       entry.URL,
-				Protocol:  media.ProtocolDASH,
-				Container: media.ContainerMP4,
+				ID:           "dash-" + cdn,
+				URL:          entry.URL,
+				Protocol:     media.ProtocolDASH,
+				Container:    media.ContainerMP4,
+				DRMProtected: strings.Contains(entry.URL, "/drm/"),
 			})
 		}
 	}

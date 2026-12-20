@@ -201,6 +201,42 @@ func TestYouTubePlaylistCollection(t *testing.T) {
 	}
 }
 
+func TestYouTubeInnerTubeFallback(t *testing.T) {
+	watchURL := "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+	cassette := writeCassette(t,
+		ytdlutest.Interaction{
+			Method:          http.MethodGet,
+			URL:             watchURL,
+			StatusCode:      http.StatusOK,
+			ResponseHeaders: map[string][]string{"Content-Type": {"text/html"}},
+			ResponseBody:    `<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"aqz-KE-bpKQ","title":"Big Buck Bunny","author":"Blender","lengthSeconds":"635"}};</script>`,
+		},
+		ytdlutest.Interaction{
+			Method:          http.MethodPost,
+			URL:             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+			StatusCode:      http.StatusOK,
+			ResponseHeaders: map[string][]string{"Content-Type": {"application/json"}},
+			ResponseBody:    `{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":137,"url":"https://rr1.googlevideo.com/videoplayback?mime=video%2Fmp4","mimeType":"video/mp4; codecs=\"avc1.640028\"","width":1920,"height":1080,"bitrate":3500000}]}}`,
+		},
+	)
+
+	site := youtube.New()
+	match, _ := site.Match(watchURL)
+	item, err := site.Extract(context.Background(), extractor.Dependencies{
+		Transport: cassetteTransport{roundTripper: cassette},
+	}, match)
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if item.Title != "Big Buck Bunny" || len(item.Formats) != 1 || item.Formats[0].Height != 1080 {
+		t.Fatalf("unexpected fallback item: %+v", item)
+	}
+	if len(item.Formats[0].Headers) == 0 || item.Formats[0].Headers[0].Name != "User-Agent" {
+		t.Fatalf("expected client User-Agent header on fallback format, got %+v", item.Formats[0].Headers)
+	}
+	cassette.AssertAllUsed(t)
+}
+
 func TestYouTubeFailClosedStates(t *testing.T) {
 	cases := []struct {
 		name     string

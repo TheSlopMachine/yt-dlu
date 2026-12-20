@@ -73,3 +73,50 @@ func TestTEDExtractCassette(t *testing.T) {
 	}
 	cassette.AssertAllUsed(t)
 }
+
+func TestTEDCurrentVideoDataShape(t *testing.T) {
+	talkURL := "https://www.ted.com/talks/modern_talk"
+	nextJSON, _ := json.Marshal(map[string]any{
+		"props": map[string]any{
+			"pageProps": map[string]any{
+				"videoData": map[string]any{
+					"title":                "Modern Talk",
+					"description":          "Updated TED payload",
+					"presenterDisplayName": "Presenter",
+					"duration":             1151,
+					"hlsUrl":               "https://hls.ted.com/project_masters/1253/manifest.m3u8",
+					"primaryImageSet":      []any{map[string]any{"url": "https://pe.tedcdn.com/cover.jpg"}},
+					"videoPlayerData":      map[string]any{},
+				},
+			},
+		},
+	})
+
+	path := filepath.Join(t.TempDir(), "ted-modern.json")
+	data, _ := json.Marshal(ytdlutest.Cassette{
+		SchemaVersion: ytdlutest.SchemaVersion,
+		Interactions: []ytdlutest.Interaction{{
+			Method:          http.MethodGet,
+			URL:             talkURL,
+			StatusCode:      http.StatusOK,
+			ResponseHeaders: map[string][]string{"Content-Type": {"text/html"}},
+			ResponseBody:    `<script id="__NEXT_DATA__" type="application/json">` + string(nextJSON) + `</script>`,
+		}},
+	})
+	_ = os.WriteFile(path, data, 0o600)
+	cassette, _ := ytdlutest.NewCassette(path, ytdlutest.Options{Mode: ytdlutest.ModeReplay})
+
+	site := ted.New()
+	match, ok := site.Match(talkURL)
+	if !ok {
+		t.Fatal("expected match")
+	}
+	item, err := site.Extract(context.Background(), extractor.Dependencies{Transport: cassetteTransport{roundTripper: cassette}}, match)
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if item.Title != "Modern Talk" || item.Uploader != "Presenter" || item.Formats[0].Protocol != media.ProtocolHLS || len(item.Thumbnails) != 1 {
+		t.Fatalf("unexpected item: %+v", item)
+	}
+	cassette.AssertAllUsed(t)
+}

@@ -3,9 +3,12 @@
 package youtube
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"iter"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -226,10 +229,43 @@ func (site *YouTube) Extract(
 		}
 	}
 
-	formats, drmOnly, err := site.extractFormats(ctx, dependencies, playerResponse, target, playerURL, playerID, poToken)
+	activeProfile := profile
+	formats, drmOnly, err := site.extractFormats(ctx, dependencies, playerResponse, target, playerURL, playerID, poToken, activeProfile.UserAgent)
 	if err != nil {
 		return nil, err
 	}
+	if len(formats) == 0 && !drmOnly {
+		// Modern watch-page web responses often omit direct stream URLs; try mobile InnerTube clients.
+		for _, fallbackName := range []string{"android", "ios"} {
+			fallbackProfile, exists := profiles[fallbackName]
+			if !exists {
+				continue
+			}
+			fallbackResponse, fallbackErr := fetchInnerTubePlayer(ctx, dependencies, target.ID, fallbackProfile)
+			if fallbackErr != nil {
+				continue
+			}
+			if checkPlayability(fallbackResponse, target.URL) != nil {
+				continue
+			}
+			fallbackFormats, fallbackDRMOnly, extractErr := site.extractFormats(ctx, dependencies, fallbackResponse, target, playerURL, playerID, poToken, fallbackProfile.UserAgent)
+			if extractErr != nil {
+				continue
+			}
+			if len(fallbackFormats) > 0 {
+				formats = fallbackFormats
+				activeProfile = fallbackProfile
+				if existingTitle, _ := jsonpath.String(playerResponse, "videoDetails", "title"); existingTitle == "" {
+					playerResponse = fallbackResponse
+				}
+				break
+			}
+			if fallbackDRMOnly {
+				drmOnly = true
+			}
+		}
+	}
+	_ = activeProfile
 	if len(formats) == 0 {
 		if drmOnly {
 			return nil, &media.Error{
@@ -384,7 +420,12 @@ func (site *YouTube) extractFormats(
 	playerURL string,
 	playerID string,
 	poToken string,
+	userAgent string,
 ) ([]media.Format, bool, error) {
+	var formatHeaders []media.Header
+	if userAgent != "" {
+		formatHeaders = []media.Header{{Name: "User-Agent", Value: userAgent}}
+	}
 	var pending []pendingFormat
 	drmOnly := false
 
@@ -452,6 +493,7 @@ func (site *YouTube) extractFormats(
 					Bitrate:      bitrate,
 					SizeBytes:    contentLength,
 					DRMProtected: hasDRM,
+					Headers:      formatHeaders,
 				},
 				cipherS:  cipherS,
 				cipherSP: cipherSP,
@@ -563,6 +605,7 @@ func (site *YouTube) extractFormats(
 			URL:       hlsURL,
 			Protocol:  media.ProtocolHLS,
 			Container: media.ContainerMP4,
+			Headers:   formatHeaders,
 		})
 	}
 	if dashURL, ok := jsonpath.String(playerResponse, "streamingData", "dashManifestUrl"); ok && dashURL != "" {
@@ -571,6 +614,7 @@ func (site *YouTube) extractFormats(
 			URL:       dashURL,
 			Protocol:  media.ProtocolDASH,
 			Container: media.ContainerMP4,
+			Headers:   formatHeaders,
 		})
 	}
 
@@ -752,6 +796,60 @@ func uniqueNonEmpty(items []pendingFormat, selectValue func(pendingFormat) strin
 		unique = append(unique, value)
 	}
 	return unique
+}
+
+func fetchInnerTubePlayer(
+	ctx context.Context,
+	dependencies extractor.Dependencies,
+	videoID string,
+	profile ClientProfile,
+) (any, error) {
+	if dependencies.Transport == nil {
+		return nil, media.New(media.ErrInvalidInput, extractorName, "", "transport is nil")
+	}
+	clientPayload := map[string]any{
+		"clientName":    profile.ClientName,
+		"clientVersion": profile.ClientVersion,
+		"hl":            "en",
+		"gl":            "US",
+	}
+	if profile.AndroidSDK > 0 {
+		clientPayload["androidSdkVersion"] = profile.AndroidSDK
+	}
+	if profile.DeviceModel != "" {
+		clientPayload["deviceModel"] = profile.DeviceModel
+	}
+	bodyBytes, err := json.Marshal(map[string]any{
+		"context":        map[string]any{"client": clientPayload},
+		"videoId":        videoID,
+		"contentCheckOk": true,
+		"racyCheckOk":    true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	const endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	if profile.UserAgent != "" {
+		request.Header.Set("User-Agent", profile.UserAgent)
+	}
+	response, err := dependencies.Transport.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, media.New(media.ErrProtocol, extractorName, endpoint, http.StatusText(response.StatusCode))
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, extractor.DefaultMaxBodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	return jsonpath.Decode(raw)
 }
 
 func firstNonEmpty(values ...string) string {

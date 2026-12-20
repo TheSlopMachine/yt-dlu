@@ -70,7 +70,7 @@ func (TED) Match(rawURL string) (extractor.Match, bool) {
 	}, true
 }
 
-// Extract parses __NEXT_DATA__ on a TED talk page for playerData JSON.
+// Extract parses __NEXT_DATA__ on a TED talk page for videoData or legacy playerData JSON.
 func (TED) Extract(ctx context.Context, dependencies extractor.Dependencies, target extractor.Match) (*media.Media, error) {
 	body, _, err := extractor.FetchBytes(ctx, dependencies, extractorName, target.URL, nil)
 	if err != nil {
@@ -80,17 +80,24 @@ func (TED) Extract(ctx context.Context, dependencies extractor.Dependencies, tar
 	if err != nil {
 		return nil, media.Wrap(media.ErrProtocol, extractorName, target.URL, "missing __NEXT_DATA__ on TED page", err)
 	}
-	playerDataRaw, ok := jsonpath.String(nextPayload, "props", "pageProps", "videoData", "playerData")
+	videoData, ok := jsonpath.Map(nextPayload, "props", "pageProps", "videoData")
 	if !ok {
-		return nil, media.New(media.ErrNotFound, extractorName, target.URL, "missing playerData in TED payload")
+		return nil, media.New(media.ErrNotFound, extractorName, target.URL, "missing videoData in TED payload")
 	}
-	playerData, err := jsonpath.Decode([]byte(playerDataRaw))
-	if err != nil {
-		return nil, media.Wrap(media.ErrProtocol, extractorName, target.URL, "invalid TED playerData JSON", err)
+
+	var playerData any
+	if playerDataRaw, exists := jsonpath.String(videoData, "playerData"); exists && playerDataRaw != "" {
+		decoded, decodeErr := jsonpath.Decode([]byte(playerDataRaw))
+		if decodeErr != nil {
+			return nil, media.Wrap(media.ErrProtocol, extractorName, target.URL, "invalid TED playerData JSON", decodeErr)
+		}
+		playerData = decoded
+	} else if nested, exists := jsonpath.Map(videoData, "videoPlayerData"); exists {
+		playerData = nested
 	}
 
 	var formats []media.Format
-	if hlsURL, ok := jsonpath.String(playerData, "resources", "hls", "stream"); ok && hlsURL != "" {
+	if hlsURL, ok := jsonpath.String(videoData, "hlsUrl"); ok && hlsURL != "" {
 		formats = append(formats, media.Format{
 			ID:        "hls",
 			URL:       hlsURL,
@@ -98,33 +105,52 @@ func (TED) Extract(ctx context.Context, dependencies extractor.Dependencies, tar
 			Container: media.ContainerMP4,
 		})
 	}
-	if h264, ok := jsonpath.Slice(playerData, "resources", "h264"); ok {
-		for _, entry := range h264 {
-			fileURL, _ := jsonpath.String(entry, "file")
-			if fileURL == "" {
-				continue
-			}
-			bitrate, _ := jsonpath.Int64(entry, "bitrate")
+	if playerData != nil {
+		if hlsURL, ok := jsonpath.String(playerData, "resources", "hls", "stream"); ok && hlsURL != "" && len(formats) == 0 {
 			formats = append(formats, media.Format{
-				ID:         "h264",
-				URL:        fileURL,
-				Protocol:   media.ProtocolHTTPS,
-				Container:  media.ContainerMP4,
-				VideoCodec: media.Codec{Family: media.CodecH264},
-				AudioCodec: media.Codec{Family: media.CodecAAC},
-				Bitrate:    bitrate * 1000,
+				ID:        "hls",
+				URL:       hlsURL,
+				Protocol:  media.ProtocolHLS,
+				Container: media.ContainerMP4,
 			})
+		}
+		if h264, ok := jsonpath.Slice(playerData, "resources", "h264"); ok {
+			for _, entry := range h264 {
+				fileURL, _ := jsonpath.String(entry, "file")
+				if fileURL == "" {
+					continue
+				}
+				bitrate, _ := jsonpath.Int64(entry, "bitrate")
+				formats = append(formats, media.Format{
+					ID:         "h264",
+					URL:        fileURL,
+					Protocol:   media.ProtocolHTTPS,
+					Container:  media.ContainerMP4,
+					VideoCodec: media.Codec{Family: media.CodecH264},
+					AudioCodec: media.Codec{Family: media.CodecAAC},
+					Bitrate:    bitrate * 1000,
+				})
+			}
 		}
 	}
 	if len(formats) == 0 {
 		return nil, media.New(media.ErrNotFound, extractorName, target.URL, "no playable TED streams found")
 	}
 
-	title, _ := jsonpath.FirstString(playerData, []any{"title"}, []any{"name"})
-	description, _ := jsonpath.String(nextPayload, "props", "pageProps", "videoData", "description")
-	uploader, _ := jsonpath.String(nextPayload, "props", "pageProps", "videoData", "presenterDisplayName")
-	durationSeconds, _ := jsonpath.Int64(playerData, "duration")
-	thumb, _ := jsonpath.String(playerData, "thumb")
+	title, _ := jsonpath.String(videoData, "title")
+	if title == "" && playerData != nil {
+		title, _ = jsonpath.FirstString(playerData, []any{"title"}, []any{"name"})
+	}
+	description, _ := jsonpath.String(videoData, "description")
+	uploader, _ := jsonpath.String(videoData, "presenterDisplayName")
+	durationSeconds, _ := jsonpath.Int64(videoData, "duration")
+	if durationSeconds == 0 && playerData != nil {
+		durationSeconds, _ = jsonpath.Int64(playerData, "duration")
+	}
+	thumb, _ := jsonpath.String(videoData, "primaryImageSet", 0, "url")
+	if thumb == "" && playerData != nil {
+		thumb, _ = jsonpath.String(playerData, "thumb")
+	}
 
 	item := &media.Media{
 		SchemaVersion: media.SchemaVersion,
