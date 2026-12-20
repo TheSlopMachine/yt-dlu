@@ -1,0 +1,56 @@
+name: live-smoke
+
+# Isolated live upstream smoke tests behind the //go:build live tag.
+# Scheduled and manual only: never blocks pull requests or releases.
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'Space-separated packages to test (defaults to ./...)'
+        required: false
+        default: './...'
+        type: string
+      timeout:
+        description: 'Per-package go test timeout (for example 5m, 10m)'
+        required: false
+        default: '5m'
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: live-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Run live smoke tests
+        env:
+          PACKAGES: ${{ inputs.packages || './...' }}
+          TEST_TIMEOUT: ${{ inputs.timeout || '5m' }}
+        run: |
+          set -euo pipefail
+          read -r -a package_list <<< "$PACKAGES"
+          go test -tags live -count=1 -timeout "$TEST_TIMEOUT" "${package_list[@]}"
+
+      - name: Report summary
+        if: always()
+        env:
+          PACKAGES: ${{ inputs.packages || './...' }}
+          JOB_STATUS: ${{ job.status }}
+        run: 'echo "live-smoke (${PACKAGES}): ${JOB_STATUS}" >> "$GITHUB_STEP_SUMMARY"'

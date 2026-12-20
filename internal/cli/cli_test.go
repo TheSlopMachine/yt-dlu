@@ -1,0 +1,396 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/TheSlopMachine/lifecycle/configuration"
+	"github.com/TheSlopMachine/lifecycle/lifecycletest"
+	"github.com/TheSlopMachine/lifecycle/text"
+	ytdlu "github.com/TheSlopMachine/yt-dlu"
+	"github.com/TheSlopMachine/yt-dlu/media"
+)
+
+func newTestProgram(factory ClientFactory, lookupEnv func(string) string) *Options {
+	return &Options{
+		Build: BuildInfo{
+			Version: "1.2.3",
+			Commit:  "abc1234",
+			Time:    "2026-12-20T00:00:00Z",
+		},
+		ClientFactory: factory,
+		LookupEnv:     lookupEnv,
+	}
+}
+
+func TestCatalogAndProgramValidation(t *testing.T) {
+	if err := text.Verify(catalog); err != nil {
+		t.Fatalf("catalog verification failed: %v", err)
+	}
+	if err := configuration.ValidateMigrations(migrations); err != nil {
+		t.Fatalf("migrations validation failed: %v", err)
+	}
+	program := NewProgram(*newTestProgram(nil, nil))
+	if err := program.Validate(); err != nil {
+		t.Fatalf("program validation failed: %v", err)
+	}
+}
+
+func TestExitCodeMapping(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"nil", nil, ExitSuccess},
+		{"broken pipe io", io.ErrClosedPipe, ExitSuccess},
+		{"broken pipe syscall", fmt.Errorf("write stdout: %w", syscall.EPIPE), ExitSuccess},
+		{"invalid input", media.ErrInvalidInput, ExitUsage},
+		{"unsupported", media.ErrUnsupported, ExitNotFound},
+		{"not found", media.ErrNotFound, ExitNotFound},
+		{"auth required", media.ErrAuthRequired, ExitAccessDenied},
+		{"geo blocked", media.ErrGeoBlocked, ExitAccessDenied},
+		{"drm protected", media.ErrDRMProtected, ExitAccessDenied},
+		{"rate limited", media.ErrRateLimited, ExitNetwork},
+		{"protocol", media.ErrProtocol, ExitNetwork},
+		{"external tool", media.ErrExternalTool, ExitExternalTool},
+		{"canceled", media.ErrCanceled, ExitCanceled},
+		{"context canceled", context.Canceled, ExitCanceled},
+		{"context deadline", context.DeadlineExceeded, ExitCanceled},
+		{"conflict", media.ErrConflict, ExitConflict},
+		{"exhausted", media.ErrExhausted, ExitGeneral},
+		{"wrapped media error", media.Wrap(media.ErrRateLimited, "test", "https://example.com/?token=secret", "slow down", errors.New("429")), ExitNetwork},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := ExitCodeFor(testCase.err)
+			if got != testCase.want {
+				t.Fatalf("ExitCodeFor(%v) = %d, want %d", testCase.err, got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestMergeBatchExitCode(t *testing.T) {
+	if got := MergeBatchExitCode(ExitSuccess, ExitNotFound); got != ExitNotFound {
+		t.Fatalf("got %d, want %d", got, ExitNotFound)
+	}
+	if got := MergeBatchExitCode(ExitGeneral, ExitAccessDenied); got != ExitAccessDenied {
+		t.Fatalf("got %d, want %d", got, ExitAccessDenied)
+	}
+	if got := MergeBatchExitCode(ExitAccessDenied, ExitCanceled); got != ExitCanceled {
+		t.Fatalf("got %d, want %d", got, ExitCanceled)
+	}
+}
+
+func TestVersionAndSitesCommands(t *testing.T) {
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+
+	versionResult := lifecycletest.Run(t, program, "version")
+	if versionResult.Code != 0 {
+		t.Fatalf("version exit=%d stderr=%s", versionResult.Code, versionResult.Errors)
+	}
+	if !strings.HasPrefix(versionResult.Output, "yt-dlu version 1.2.3\n") {
+		t.Fatalf("unexpected version output: %q", versionResult.Output)
+	}
+
+	sitesResult := lifecycletest.Run(t, program, "sites", "--json")
+	if sitesResult.Code != 0 {
+		t.Fatalf("sites exit=%d stderr=%s", sitesResult.Code, sitesResult.Errors)
+	}
+	var sites []ytdlu.SiteInfo
+	if err := json.Unmarshal([]byte(sitesResult.Output), &sites); err != nil {
+		t.Fatalf("sites json invalid: %v\noutput=%s", err, sitesResult.Output)
+	}
+	if len(sites) == 0 {
+		t.Fatal("expected at least one registered extractor")
+	}
+}
+
+func TestConfigLifecycleAndSecretMasking(t *testing.T) {
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+
+	initResult := lifecycletest.Run(t, program, "config", "init")
+	if initResult.Code != 0 {
+		t.Fatalf("config init exit=%d stderr=%s", initResult.Code, initResult.Errors)
+	}
+
+	setResult := lifecycletest.Run(t, program, "config", "set", "YT_DLU_PROXY_URL", "socks5://user:hunter2@127.0.0.1:1080")
+	if setResult.Code != 0 {
+		t.Fatalf("config set exit=%d stderr=%s", setResult.Code, setResult.Errors)
+	}
+
+	listResult := lifecycletest.Run(t, program, "config", "list")
+	if listResult.Code != 0 {
+		t.Fatalf("config list exit=%d stderr=%s", listResult.Code, listResult.Errors)
+	}
+	if strings.Contains(listResult.Output, "hunter2") {
+		t.Fatalf("config list leaked secret proxy password: %s", listResult.Output)
+	}
+	if !strings.Contains(listResult.Output, "YT_DLU_CONCURRENCY") {
+		t.Fatalf("config list missing YT_DLU_CONCURRENCY: %s", listResult.Output)
+	}
+}
+
+func TestDoctorJSON(t *testing.T) {
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+
+	result := lifecycletest.Run(t, program, "doctor", "--json")
+	if result.Code != 0 {
+		t.Fatalf("doctor exit=%d stderr=%s output=%s", result.Code, result.Errors, result.Output)
+	}
+	var checks []doctorCheck
+	if err := json.Unmarshal([]byte(result.Output), &checks); err != nil {
+		t.Fatalf("doctor json invalid: %v\noutput=%s", err, result.Output)
+	}
+	if len(checks) < 5 {
+		t.Fatalf("expected at least 5 doctor checks, got %d", len(checks))
+	}
+}
+
+func TestInfoFormatsStreamAndBareURL(t *testing.T) {
+	payload := bytes.Repeat([]byte("media-bytes-0123"), 512)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/clip.mp4":
+			writer.Header().Set("Content-Type", "video/mp4")
+			writer.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			_, _ = writer.Write(payload)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	clipURL := server.URL + "/clip.mp4"
+
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+
+	// info --json
+	infoResult := lifecycletest.Run(t, program, "info", "--json", clipURL)
+	if infoResult.Code != 0 {
+		t.Fatalf("info --json exit=%d stderr=%s", infoResult.Code, infoResult.Errors)
+	}
+	if !strings.Contains(infoResult.Output, `"schema_version": 1`) {
+		t.Fatalf("info --json missing schema_version: %s", infoResult.Output)
+	}
+
+	// info --jsonl from stdin
+	jsonlResult := lifecycletest.RunWithInput(t, program, "# comment\n\n"+clipURL+"\n", "info", "--jsonl", "-")
+	if jsonlResult.Code != 0 {
+		t.Fatalf("info --jsonl exit=%d stderr=%s", jsonlResult.Code, jsonlResult.Errors)
+	}
+	lines := strings.Split(strings.TrimSpace(jsonlResult.Output), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 NDJSON line, got %d: %q", len(lines), jsonlResult.Output)
+	}
+
+	// formats
+	formatsResult := lifecycletest.Run(t, program, "formats", clipURL)
+	if formatsResult.Code != 0 {
+		t.Fatalf("formats exit=%d stderr=%s", formatsResult.Code, formatsResult.Errors)
+	}
+	if !strings.Contains(formatsResult.Output, "CONTAINER") {
+		t.Fatalf("formats missing table header: %s", formatsResult.Output)
+	}
+
+	// stream writes exact raw bytes to stdout
+	var streamOut, streamErr bytes.Buffer
+	code := program.Main([]string{"stream", clipURL}, strings.NewReader(""), &streamOut, &streamErr)
+	if code != 0 {
+		t.Fatalf("stream exit=%d stderr=%s", code, streamErr.String())
+	}
+	if !bytes.Equal(streamOut.Bytes(), payload) {
+		t.Fatalf("stream bytes mismatch: got %d bytes, want %d bytes", streamOut.Len(), len(payload))
+	}
+
+	// get -o - matches stream behavior
+	var pipeOut, pipeErr bytes.Buffer
+	pipeCode := program.Main([]string{"get", "-o", "-", clipURL}, strings.NewReader(""), &pipeOut, &pipeErr)
+	if pipeCode != 0 {
+		t.Fatalf("get -o - exit=%d stderr=%s", pipeCode, pipeErr.String())
+	}
+	if !bytes.Equal(pipeOut.Bytes(), payload) {
+		t.Fatalf("get -o - bytes mismatch: got %d bytes, want %d bytes", pipeOut.Len(), len(payload))
+	}
+
+	// bare URL routes to get and saves file
+	outputDir := t.TempDir()
+	var getOut, getErr bytes.Buffer
+	getCode := program.Main([]string{clipURL, "--directory", outputDir, "--print-path"}, strings.NewReader(""), &getOut, &getErr)
+	if getCode != 0 {
+		t.Fatalf("bare URL get exit=%d stderr=%s", getCode, getErr.String())
+	}
+	savedPath := strings.TrimSpace(getOut.String())
+	if savedPath == "" || filepath.Dir(savedPath) != outputDir {
+		t.Fatalf("unexpected saved path %q (dir %q)", savedPath, outputDir)
+	}
+	savedBytes, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatalf("read saved file: %v", err)
+	}
+	if !bytes.Equal(savedBytes, payload) {
+		t.Fatalf("saved bytes mismatch: got %d, want %d", len(savedBytes), len(payload))
+	}
+
+	// unknown non-URL bare argument exits 2
+	badResult := lifecycletest.Run(t, program, "not-a-url")
+	if badResult.Code != ExitUsage {
+		t.Fatalf("unknown bare arg exit=%d, want %d", badResult.Code, ExitUsage)
+	}
+}
+
+type brokenPipeWriter struct{}
+
+func (brokenPipeWriter) Write(_ []byte) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+
+func TestStreamBrokenPipeExitsZero(t *testing.T) {
+	payload := bytes.Repeat([]byte("z"), 16<<10)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "video/mp4")
+		writer.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		_, _ = writer.Write(payload)
+	}))
+	defer server.Close()
+
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+	var errorOutput bytes.Buffer
+	code := program.Main([]string{"stream", server.URL + "/clip.mp4"}, strings.NewReader(""), brokenPipeWriter{}, &errorOutput)
+	if code != ExitSuccess {
+		t.Fatalf("broken pipe exit=%d, want %d (stderr=%s)", code, ExitSuccess, errorOutput.String())
+	}
+	if errorOutput.Len() != 0 {
+		t.Fatalf("expected silent stderr on broken pipe, got %q", errorOutput.String())
+	}
+}
+
+func TestTerminalHelpersAndErrorFormatting(t *testing.T) {
+	noColorEnv := func(key string) string {
+		if key == "NO_COLOR" {
+			return "1"
+		}
+		return ""
+	}
+	var buffer bytes.Buffer
+	if style := detectTerminalStyle(&buffer, "auto", noColorEnv); style.color {
+		t.Fatal("expected color disabled with NO_COLOR and non-TTY buffer")
+	}
+	if style := detectTerminalStyle(&buffer, "always", noColorEnv); !style.color {
+		t.Fatal("expected color enabled with --color=always")
+	}
+	if got := formatBytesIEC(1536); got != "1.5 KiB" {
+		t.Fatalf("formatBytesIEC(1536) = %q", got)
+	}
+	if got := formatDurationShort(65 * time.Second); got != "01:05" {
+		t.Fatalf("formatDurationShort(65s) = %q", got)
+	}
+	if got := formatDurationShort(3665 * time.Second); got != "01:01:05" {
+		t.Fatalf("formatDurationShort(3665s) = %q", got)
+	}
+
+	var textErr bytes.Buffer
+	mediaErr := &media.Error{
+		Kind:       media.ErrRateLimited,
+		Extractor:  "youtube",
+		HTTPStatus: 429,
+		Message:    "Too many requests",
+		Hint:       "Wait and retry",
+	}
+	writeStructuredError(&textErr, mediaErr, false)
+	if !strings.Contains(textErr.String(), "HTTP 429") || !strings.Contains(textErr.String(), "Wait and retry") {
+		t.Fatalf("unexpected formatted error: %q", textErr.String())
+	}
+
+	var jsonErr bytes.Buffer
+	writeStructuredError(&jsonErr, mediaErr, true)
+	if !strings.Contains(jsonErr.String(), `"exit_code":5`) {
+		t.Fatalf("unexpected json error: %q", jsonErr.String())
+	}
+}
+
+func TestArchiveSidecarAndContainerValidation(t *testing.T) {
+	payload := bytes.Repeat([]byte("m2-bytes-"), 256)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/sample.mp4":
+			writer.Header().Set("Content-Type", "video/mp4")
+			writer.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			_, _ = writer.Write(payload)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	clipURL := server.URL + "/sample.mp4"
+
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+	outputDir := t.TempDir()
+	archivePath := filepath.Join(t.TempDir(), "archive.txt")
+
+	// Invalid container fails closed with exit code 2.
+	badContainer := lifecycletest.Run(t, program, "get", "--container", "avi", "--directory", outputDir, clipURL)
+	if badContainer.Code != ExitUsage {
+		t.Fatalf("invalid container exit=%d, want %d (stderr=%s)", badContainer.Code, ExitUsage, badContainer.Errors)
+	}
+
+	// Invalid subtitle format fails closed with exit code 2.
+	badSub := lifecycletest.Run(t, program, "get", "--subtitles", "en", "--subtitle-format", "ass", "--directory", outputDir, clipURL)
+	if badSub.Code != ExitUsage {
+		t.Fatalf("invalid subtitle format exit=%d, want %d (stderr=%s)", badSub.Code, ExitUsage, badSub.Errors)
+	}
+
+	// First download records archive and writes metadata sidecar.
+	firstResult := lifecycletest.Run(t, program, "get",
+		"--directory", outputDir,
+		"--archive", archivePath,
+		"--write-info-json",
+		"--container", "mkv",
+		"--print-path",
+		clipURL,
+	)
+	if firstResult.Code != 0 {
+		t.Fatalf("first archived get exit=%d stderr=%s", firstResult.Code, firstResult.Errors)
+	}
+	archiveContent, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatalf("read archive: %v", err)
+	}
+	if len(strings.TrimSpace(string(archiveContent))) == 0 {
+		t.Fatal("expected archive file to contain recorded entry")
+	}
+
+	savedPath := strings.TrimSpace(firstResult.Output)
+	infoSidecar := savedPath + ".info.json"
+	if _, statErr := os.Stat(infoSidecar); statErr != nil {
+		t.Fatalf("expected metadata sidecar %s to exist: %v", infoSidecar, statErr)
+	}
+
+	// Second download with the same archive skips cleanly without conflict.
+	secondResult := lifecycletest.Run(t, program, "get",
+		"--directory", outputDir,
+		"--archive", archivePath,
+		clipURL,
+	)
+	if secondResult.Code != 0 {
+		t.Fatalf("second archived get exit=%d stderr=%s", secondResult.Code, secondResult.Errors)
+	}
+}

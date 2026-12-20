@@ -1,0 +1,891 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/TheSlopMachine/lifecycle"
+	"github.com/TheSlopMachine/lifecycle/directories"
+	"github.com/TheSlopMachine/lifecycle/text"
+	ytdlu "github.com/TheSlopMachine/yt-dlu"
+	"github.com/TheSlopMachine/yt-dlu/media"
+	"github.com/TheSlopMachine/yt-dlu/pipeline/archive"
+	"github.com/TheSlopMachine/yt-dlu/pipeline/ffmpeg"
+	"github.com/TheSlopMachine/yt-dlu/transport"
+)
+
+type sharedFlags struct {
+	format         string
+	audioOnly      bool
+	output         string
+	directory      string
+	container      string
+	archivePath    string
+	writeInfoJSON  bool
+	writeChapters  bool
+	subtitles      string
+	subtitleFormat string
+	overwrite      bool
+	resume         bool
+	noResume       bool
+	printPath      bool
+	items          string
+	limit          int
+	reverse        bool
+	flat           bool
+	yesPlaylist    bool
+	noPlaylist     bool
+	proxy          string
+	cookies        string
+	headers        []string
+	rateLimit      string
+	timeout        time.Duration
+	retries        int
+	concurrency    int
+	userAgent      string
+	jsonOutput     bool
+	jsonlOutput    bool
+	quiet          bool
+	verbose        bool
+	noProgress     bool
+	color          string
+	dryRun         bool
+	failFast       bool
+}
+
+func (flags *sharedFlags) bindSelectionFlags(command *cobra.Command) {
+	set := command.Flags()
+	set.StringVarP(&flags.format, "format", "f", "", text.T("ytdlu.flag.format"))
+	set.BoolVarP(&flags.audioOnly, "audio-only", "a", false, text.T("ytdlu.flag.audio_only"))
+	set.StringVar(&flags.container, "container", "", text.T("ytdlu.flag.container"))
+	set.StringVar(&flags.subtitles, "subtitles", "", text.T("ytdlu.flag.subtitles"))
+	set.StringVar(&flags.subtitleFormat, "subtitle-format", "vtt", text.T("ytdlu.flag.subtitle_format"))
+}
+
+func (flags *sharedFlags) bindOutputFlags(command *cobra.Command) {
+	set := command.Flags()
+	set.StringVarP(&flags.output, "output", "o", "", text.T("ytdlu.flag.output"))
+	set.StringVarP(&flags.directory, "directory", "d", "", text.T("ytdlu.flag.directory"))
+	set.StringVar(&flags.archivePath, "archive", "", text.T("ytdlu.flag.archive"))
+	set.BoolVar(&flags.writeInfoJSON, "write-info-json", false, text.T("ytdlu.flag.write_info_json"))
+	set.BoolVar(&flags.writeChapters, "write-chapters", false, text.T("ytdlu.flag.write_chapters"))
+	set.BoolVar(&flags.overwrite, "overwrite", false, text.T("ytdlu.flag.overwrite"))
+	set.BoolVar(&flags.resume, "continue", true, text.T("ytdlu.flag.continue"))
+	set.BoolVar(&flags.noResume, "no-continue", false, text.T("ytdlu.flag.no_continue"))
+	set.BoolVar(&flags.printPath, "print-path", false, text.T("ytdlu.flag.print_path"))
+	set.BoolVar(&flags.dryRun, "dry-run", false, text.T("ytdlu.flag.dry_run"))
+	set.BoolVar(&flags.failFast, "fail-fast", false, text.T("ytdlu.flag.fail_fast"))
+}
+
+func (flags *sharedFlags) bindCollectionFlags(command *cobra.Command) {
+	set := command.Flags()
+	set.StringVar(&flags.items, "items", "", text.T("ytdlu.flag.items"))
+	set.IntVar(&flags.limit, "limit", 0, text.T("ytdlu.flag.limit"))
+	set.BoolVar(&flags.reverse, "reverse", false, text.T("ytdlu.flag.reverse"))
+	set.BoolVar(&flags.flat, "flat", false, text.T("ytdlu.flag.flat"))
+	set.BoolVar(&flags.yesPlaylist, "yes-playlist", false, text.T("ytdlu.flag.yes_playlist"))
+	set.BoolVar(&flags.noPlaylist, "no-playlist", false, text.T("ytdlu.flag.no_playlist"))
+}
+
+func (flags *sharedFlags) bindNetworkFlags(command *cobra.Command) {
+	set := command.Flags()
+	set.StringVar(&flags.proxy, "proxy", "", text.T("ytdlu.flag.proxy"))
+	set.StringVar(&flags.cookies, "cookies", "", text.T("ytdlu.flag.cookies"))
+	set.StringArrayVar(&flags.headers, "header", nil, text.T("ytdlu.flag.header"))
+	set.StringVar(&flags.rateLimit, "rate-limit", "", text.T("ytdlu.flag.rate_limit"))
+	set.DurationVar(&flags.timeout, "timeout", 0, text.T("ytdlu.flag.timeout"))
+	set.IntVar(&flags.retries, "retries", -1, text.T("ytdlu.flag.retries"))
+	set.IntVarP(&flags.concurrency, "concurrency", "j", 0, text.T("ytdlu.flag.concurrency"))
+	set.StringVar(&flags.userAgent, "user-agent", "", text.T("ytdlu.flag.user_agent"))
+}
+
+func (flags *sharedFlags) bindFormatFlags(command *cobra.Command) {
+	set := command.Flags()
+	set.BoolVar(&flags.jsonOutput, "json", false, text.T("ytdlu.flag.json"))
+	set.BoolVar(&flags.jsonlOutput, "jsonl", false, text.T("ytdlu.flag.jsonl"))
+	set.BoolVarP(&flags.quiet, "quiet", "q", false, text.T("ytdlu.flag.quiet"))
+	set.BoolVarP(&flags.verbose, "verbose", "v", false, text.T("ytdlu.flag.verbose"))
+	set.BoolVar(&flags.noProgress, "no-progress", false, text.T("ytdlu.flag.no_progress"))
+	set.StringVar(&flags.color, "color", "", text.T("ytdlu.flag.color"))
+}
+
+func (flags *sharedFlags) effectiveSelector(defaultSelector string) string {
+	if flags.audioOnly {
+		if flags.format != "" {
+			return flags.format
+		}
+		return "bestaudio"
+	}
+	if flags.format != "" {
+		return flags.format
+	}
+	if defaultSelector != "" {
+		return defaultSelector
+	}
+	return "best"
+}
+
+func (runtime *commandRuntime) configureRoot(command *cobra.Command) {
+	var flags sharedFlags
+	command.Use = "yt-dlu [url...]"
+	command.Args = cobra.ArbitraryArgs
+	flags.bindSelectionFlags(command)
+	flags.bindOutputFlags(command)
+	flags.bindCollectionFlags(command)
+	flags.bindNetworkFlags(command)
+	flags.bindFormatFlags(command)
+
+	command.RunE = lifecycle.Action(func(ctx context.Context, current *lifecycle.Context, arguments []string) error {
+		if len(arguments) == 0 {
+			return command.Help()
+		}
+		if !looksLikeURLOrStdin(arguments[0]) {
+			err := media.New(media.ErrInvalidInput, "cli", "", fmt.Sprintf("unknown command or invalid url %q", arguments[0]))
+			err.Hint = "Run `yt-dlu help` to see commands, or pass an http/https URL"
+			writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+			return silentExitError(ExitUsage)
+		}
+		return runtime.runGet(ctx, current, arguments, &flags)
+	})
+}
+
+func (runtime *commandRuntime) newGetCommand() *cobra.Command {
+	var flags sharedFlags
+	command := &cobra.Command{
+		Use:   "get <url>...",
+		Short: text.T("ytdlu.get.short"),
+		Args:  cobra.MinimumNArgs(1),
+		RunE: lifecycle.Action(func(ctx context.Context, current *lifecycle.Context, arguments []string) error {
+			return runtime.runGet(ctx, current, arguments, &flags)
+		}),
+	}
+	flags.bindSelectionFlags(command)
+	flags.bindOutputFlags(command)
+	flags.bindCollectionFlags(command)
+	flags.bindNetworkFlags(command)
+	flags.bindFormatFlags(command)
+	return command
+}
+
+func (runtime *commandRuntime) newStreamCommand() *cobra.Command {
+	var flags sharedFlags
+	command := &cobra.Command{
+		Use:   "stream <url>",
+		Short: text.T("ytdlu.stream.short"),
+		Args:  cobra.ExactArgs(1),
+		RunE: lifecycle.Action(func(ctx context.Context, current *lifecycle.Context, arguments []string) error {
+			return runtime.runStream(ctx, current, arguments[0], &flags)
+		}),
+	}
+	flags.bindSelectionFlags(command)
+	flags.bindNetworkFlags(command)
+	flags.bindFormatFlags(command)
+	return command
+}
+
+func (runtime *commandRuntime) newInfoCommand() *cobra.Command {
+	var flags sharedFlags
+	command := &cobra.Command{
+		Use:   "info <url>...",
+		Short: text.T("ytdlu.info.short"),
+		Args:  cobra.MinimumNArgs(1),
+		RunE: lifecycle.Action(func(ctx context.Context, current *lifecycle.Context, arguments []string) error {
+			return runtime.runInfo(ctx, current, arguments, &flags)
+		}),
+	}
+	flags.bindSelectionFlags(command)
+	flags.bindCollectionFlags(command)
+	flags.bindNetworkFlags(command)
+	flags.bindFormatFlags(command)
+	return command
+}
+
+func (runtime *commandRuntime) newFormatsCommand() *cobra.Command {
+	var flags sharedFlags
+	command := &cobra.Command{
+		Use:   "formats <url>",
+		Short: text.T("ytdlu.formats.short"),
+		Args:  cobra.ExactArgs(1),
+		RunE: lifecycle.Action(func(ctx context.Context, current *lifecycle.Context, arguments []string) error {
+			return runtime.runFormats(ctx, current, arguments[0], &flags)
+		}),
+	}
+	flags.bindNetworkFlags(command)
+	flags.bindFormatFlags(command)
+	return command
+}
+
+func (runtime *commandRuntime) newSitesCommand() *cobra.Command {
+	var search string
+	var jsonOutput bool
+	command := &cobra.Command{
+		Use:   "sites",
+		Short: text.T("ytdlu.sites.short"),
+		Args:  cobra.NoArgs,
+		RunE: lifecycle.Action(func(_ context.Context, current *lifecycle.Context, _ []string) error {
+			client, err := runtime.clientFactory()
+			if err != nil {
+				writeStructuredError(current.Errors, err, jsonOutput)
+				return silentExitError(ExitCodeFor(err))
+			}
+			defer client.Close()
+
+			sites := filterSites(client.Sites(), search)
+			if jsonOutput {
+				return writeJSON(current.Output, sites)
+			}
+			writer := tabwriter.NewWriter(current.Output, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(writer, "NAME\tDOMAINS\tCAPABILITIES\tDESCRIPTION")
+			for _, site := range sites {
+				domains := strings.Join(site.Domains, ", ")
+				if domains == "" {
+					domains = "*"
+				}
+				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
+					site.Name,
+					domains,
+					formatCapabilities(site.Capabilities),
+					site.Description,
+				)
+			}
+			return writer.Flush()
+		}),
+	}
+	command.Flags().StringVar(&search, "search", "", text.T("ytdlu.flag.search"))
+	command.Flags().BoolVar(&jsonOutput, "json", false, text.T("ytdlu.flag.json"))
+	return command
+}
+
+func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sharedFlags, observer func(media.Event)) (*ytdlu.Client, func(), error) {
+	values := current.Values()
+	settings := runtime.settings
+	var options []ytdlu.Option
+	var closers []func()
+
+	selector := flags.effectiveSelector(settings.DefaultFormat.From(values))
+	options = append(options, ytdlu.WithFormatSelector(selector))
+
+	outputTemplate := settings.OutputTemplate.From(values)
+	if outputTemplate != "" {
+		options = append(options, ytdlu.WithOutputTemplate(outputTemplate))
+	}
+
+	concurrency := settings.Concurrency.From(values)
+	if flags.concurrency > 0 {
+		concurrency = flags.concurrency
+	}
+	if concurrency > 0 {
+		options = append(options, ytdlu.WithConcurrency(concurrency))
+	}
+
+	timeout := settings.Timeout.From(values)
+	if flags.timeout > 0 {
+		timeout = flags.timeout
+	}
+	if timeout > 0 {
+		options = append(options, ytdlu.WithRequestTimeout(timeout), ytdlu.WithTimeout(timeout))
+	}
+
+	userAgent := settings.UserAgent.From(values)
+	if flags.userAgent != "" {
+		userAgent = flags.userAgent
+	}
+	if userAgent != "" {
+		options = append(options, ytdlu.WithUserAgent(userAgent))
+	}
+
+	proxyURL := settings.ProxyURL.From(values)
+	if flags.proxy != "" {
+		proxyURL = flags.proxy
+	}
+	if proxyURL != "" {
+		provider, err := transport.NewStaticProxyProvider(proxyURL, runtime.lookupEnv("NO_PROXY"), timeout, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		closers = append(closers, func() { _ = provider.Close() })
+		options = append(options, ytdlu.WithProxyProvider(provider))
+	}
+
+	cookiesPath := settings.CookiesFile.From(values)
+	if flags.cookies != "" {
+		cookiesPath = flags.cookies
+	}
+	if cookiesPath != "" {
+		jar, err := loadCookieFile(cookiesPath)
+		if err != nil {
+			for _, closeFunc := range closers {
+				closeFunc()
+			}
+			return nil, nil, err
+		}
+		options = append(options, ytdlu.WithCookieJar(jar))
+	}
+
+	if flags.container != "" {
+		container, err := parseAllowedContainer(flags.container)
+		if err != nil {
+			for _, closeFunc := range closers {
+				closeFunc()
+			}
+			return nil, nil, err
+		}
+		options = append(options, ytdlu.WithContainer(container))
+	}
+
+	archivePath := settings.ArchiveFile.From(values)
+	if flags.archivePath != "" {
+		archivePath = flags.archivePath
+	}
+	if archivePath != "" {
+		if expanded, expandErr := directories.ExpandPath(archivePath); expandErr == nil {
+			archivePath = expanded
+		}
+		store, err := archive.Open(archivePath)
+		if err != nil {
+			for _, closeFunc := range closers {
+				closeFunc()
+			}
+			return nil, nil, err
+		}
+		closers = append(closers, func() { _ = store.Close() })
+		options = append(options, ytdlu.WithArchive(store))
+	}
+
+	ffmpegPath := settings.FFmpegPath.From(values)
+	ffprobePath := settings.FFprobePath.From(values)
+	if ffmpegPath != "" || ffprobePath != "" {
+		options = append(options, ytdlu.WithMuxer(ffmpeg.New(ffmpeg.Options{
+			FFmpegPath:  ffmpegPath,
+			FFprobePath: ffprobePath,
+		})))
+	}
+
+	if flags.writeInfoJSON {
+		options = append(options, ytdlu.WithMetadataSidecar(true))
+	}
+	if flags.writeChapters {
+		options = append(options, ytdlu.WithChaptersSidecar(true))
+	}
+	if flags.subtitles != "" {
+		languages, subtitleFormat, err := parseSubtitleOptions(flags.subtitles, flags.subtitleFormat)
+		if err != nil {
+			for _, closeFunc := range closers {
+				closeFunc()
+			}
+			return nil, nil, err
+		}
+		options = append(options, ytdlu.WithSubtitles(languages, subtitleFormat))
+	}
+
+	if observer != nil {
+		options = append(options, ytdlu.WithEventObserver(observer))
+	}
+
+	client, err := runtime.clientFactory(options...)
+	if err != nil {
+		for _, closeFunc := range closers {
+			closeFunc()
+		}
+		return nil, nil, err
+	}
+	cleanup := func() {
+		_ = client.Close()
+		for _, closeFunc := range closers {
+			closeFunc()
+		}
+	}
+	return client, cleanup, nil
+}
+
+func (runtime *commandRuntime) runGet(ctx context.Context, current *lifecycle.Context, rawInputs []string, flags *sharedFlags) error {
+	if flags.output == "-" {
+		if len(rawInputs) != 1 {
+			err := media.New(media.ErrInvalidInput, "cli", "", "output '-' supports exactly one URL")
+			writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+			return silentExitError(ExitUsage)
+		}
+		return runtime.runStream(ctx, current, rawInputs[0], flags)
+	}
+
+	urls, err := collectURLs(rawInputs, current.Input)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+
+	runCtx, cancel := withShutdownSignal(ctx)
+	defer cancel()
+
+	style := detectTerminalStyle(current.Errors, runtime.colorMode(current, flags), runtime.lookupEnv)
+	renderer := newProgressRenderer(current.Errors, style, flags.quiet, flags.noProgress)
+	client, cleanup, err := runtime.buildClient(current, flags, renderer.Observe)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	defer cleanup()
+
+	destination := flags.directory
+	if destination == "" {
+		destination = runtime.settings.OutputDir.From(current.Values())
+		if destination != "" {
+			if expanded, expandErr := directories.ExpandPath(destination); expandErr == nil {
+				destination = expanded
+			}
+		}
+	}
+	if destination == "" {
+		destination = "."
+	}
+
+	downloadOptions := []ytdlu.DownloadOption{
+		ytdlu.WithOverwrite(flags.overwrite),
+	}
+	selector := flags.effectiveSelector(runtime.settings.DefaultFormat.From(current.Values()))
+	downloadOptions = append(downloadOptions, ytdlu.WithDownloadFormatSelector(selector))
+	if flags.container != "" {
+		downloadOptions = append(downloadOptions, ytdlu.WithDownloadContainer(media.NormalizeContainer(flags.container)))
+	}
+	if flags.output != "" {
+		downloadOptions = append(downloadOptions, ytdlu.WithDownloadTemplate(flags.output))
+	}
+
+	exitCode := ExitSuccess
+	for _, rawURL := range urls {
+		if flags.dryRun {
+			item, resolveErr := client.Resolve(runCtx, rawURL)
+			if resolveErr != nil {
+				writeStructuredError(current.Errors, resolveErr, flags.jsonOutput || flags.jsonlOutput)
+				exitCode = MergeBatchExitCode(exitCode, ExitCodeFor(resolveErr))
+				if flags.failFast {
+					break
+				}
+				continue
+			}
+			plan, planErr := client.Plan(item, selector)
+			if planErr != nil {
+				writeStructuredError(current.Errors, planErr, flags.jsonOutput || flags.jsonlOutput)
+				exitCode = MergeBatchExitCode(exitCode, ExitCodeFor(planErr))
+				if flags.failFast {
+					break
+				}
+				continue
+			}
+			if flags.jsonOutput || flags.jsonlOutput {
+				_ = writeJSONLine(current.Output, map[string]any{"media": item, "plan": plan})
+			} else {
+				fmt.Fprintf(current.Output, "%s\n", filepath.Join(destination, item.Title))
+				if !flags.quiet {
+					fmt.Fprintf(current.Errors, "  %s\n", text.T("ytdlu.dry_run", item.Title))
+				}
+			}
+			continue
+		}
+
+		renderer.SetLabel(filepath.Base(rawURL))
+		result, downloadErr := client.Download(runCtx, rawURL, destination, downloadOptions...)
+		renderer.Clear()
+		if downloadErr != nil {
+			if IsBrokenPipeError(downloadErr) {
+				return nil
+			}
+			writeStructuredError(current.Errors, downloadErr, flags.jsonOutput || flags.jsonlOutput)
+			exitCode = MergeBatchExitCode(exitCode, ExitCodeFor(downloadErr))
+			if flags.failFast {
+				break
+			}
+			continue
+		}
+		if flags.printPath {
+			if _, writeErr := fmt.Fprintln(current.Output, result.PrimaryPath); IsBrokenPipeError(writeErr) {
+				return nil
+			}
+		} else if flags.jsonOutput || flags.jsonlOutput {
+			_ = writeJSONLine(current.Output, map[string]any{
+				"id":            result.Media.ID,
+				"title":         result.Media.Title,
+				"primary_path":  result.PrimaryPath,
+				"bytes_written": result.BytesWritten,
+				"resumed":       result.Resumed,
+			})
+		}
+		if !flags.quiet {
+			fmt.Fprintf(current.Errors, "  %s\n", text.T(
+				"ytdlu.saved",
+				result.PrimaryPath,
+				formatBytesIEC(result.BytesWritten),
+				formatDurationShort(result.Duration),
+			))
+		}
+	}
+	if exitCode != ExitSuccess {
+		return silentExitError(exitCode)
+	}
+	return nil
+}
+
+func (runtime *commandRuntime) runStream(ctx context.Context, current *lifecycle.Context, rawURL string, flags *sharedFlags) error {
+	runCtx, cancel := withShutdownSignal(ctx)
+	defer cancel()
+
+	style := detectTerminalStyle(current.Errors, runtime.colorMode(current, flags), runtime.lookupEnv)
+	renderer := newProgressRenderer(current.Errors, style, flags.quiet, flags.noProgress)
+	client, cleanup, err := runtime.buildClient(current, flags, renderer.Observe)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	defer cleanup()
+
+	selector := flags.effectiveSelector(runtime.settings.DefaultFormat.From(current.Values()))
+	streamOptions := []ytdlu.StreamOption{
+		ytdlu.WithStreamFormatSelector(selector),
+	}
+	if flags.container != "" {
+		streamOptions = append(streamOptions, ytdlu.WithStreamContainer(media.NormalizeContainer(flags.container)))
+	}
+
+	stream, err := client.Open(runCtx, rawURL, streamOptions...)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	defer stream.Close()
+
+	if stream.Media() != nil {
+		renderer.SetLabel(stream.Media().Title)
+	}
+	_, copyErr := io.Copy(current.Output, stream)
+	renderer.Clear()
+	if copyErr != nil {
+		if IsBrokenPipeError(copyErr) {
+			cancel()
+			return nil
+		}
+		writeStructuredError(current.Errors, copyErr, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(copyErr))
+	}
+	return nil
+}
+
+func (runtime *commandRuntime) runInfo(ctx context.Context, current *lifecycle.Context, rawInputs []string, flags *sharedFlags) error {
+	urls, err := collectURLs(rawInputs, current.Input)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+
+	runCtx, cancel := withShutdownSignal(ctx)
+	defer cancel()
+
+	client, cleanup, err := runtime.buildClient(current, flags, nil)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	defer cleanup()
+
+	var collected []*media.Media
+	exitCode := ExitSuccess
+	for _, rawURL := range urls {
+		item, resolveErr := client.Resolve(runCtx, rawURL)
+		if resolveErr != nil {
+			writeStructuredError(current.Errors, resolveErr, flags.jsonOutput || flags.jsonlOutput)
+			exitCode = MergeBatchExitCode(exitCode, ExitCodeFor(resolveErr))
+			if flags.failFast {
+				break
+			}
+			continue
+		}
+		if flags.jsonlOutput {
+			if writeErr := writeJSONLine(current.Output, item); IsBrokenPipeError(writeErr) {
+				return nil
+			}
+		} else if flags.jsonOutput {
+			collected = append(collected, item)
+		} else {
+			writeMediaSummary(current.Output, item)
+		}
+	}
+	if flags.jsonOutput && len(collected) > 0 {
+		var payload any = collected
+		if len(urls) == 1 && len(collected) == 1 {
+			payload = collected[0]
+		}
+		if writeErr := writeJSON(current.Output, payload); IsBrokenPipeError(writeErr) {
+			return nil
+		}
+	}
+	if exitCode != ExitSuccess {
+		return silentExitError(exitCode)
+	}
+	return nil
+}
+
+func (runtime *commandRuntime) runFormats(ctx context.Context, current *lifecycle.Context, rawURL string, flags *sharedFlags) error {
+	runCtx, cancel := withShutdownSignal(ctx)
+	defer cancel()
+
+	client, cleanup, err := runtime.buildClient(current, flags, nil)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	defer cleanup()
+
+	item, err := client.Resolve(runCtx, rawURL)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	if flags.jsonOutput {
+		return writeJSON(current.Output, item.Formats)
+	}
+	writer := tabwriter.NewWriter(current.Output, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(writer, "ID\tCONTAINER\tRESOLUTION\tFPS\tVIDEO\tAUDIO\tSIZE\tNOTES")
+	for _, entry := range item.Formats {
+		resolution := "audio only"
+		if entry.HasVideo() {
+			if entry.Width > 0 && entry.Height > 0 {
+				resolution = fmt.Sprintf("%dx%d", entry.Width, entry.Height)
+			} else if entry.Height > 0 {
+				resolution = fmt.Sprintf("%dp", entry.Height)
+			} else {
+				resolution = "video"
+			}
+		}
+		fps := "-"
+		if entry.FrameRate > 0 {
+			fps = strconv.FormatFloat(entry.FrameRate, 'f', -1, 64)
+		}
+		videoCodec := string(entry.VideoCodec.Family)
+		if videoCodec == "" {
+			videoCodec = "-"
+		}
+		audioCodec := string(entry.AudioCodec.Family)
+		if audioCodec == "" {
+			audioCodec = "-"
+		}
+		size := "-"
+		if entry.SizeBytes > 0 {
+			size = formatBytesIEC(entry.SizeBytes)
+			if entry.SizeIsApprox {
+				size = "~" + size
+			}
+		}
+		notes := formatNotes(entry)
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			entry.ID,
+			string(entry.Container),
+			resolution,
+			fps,
+			videoCodec,
+			audioCodec,
+			size,
+			notes,
+		)
+	}
+	return writer.Flush()
+}
+
+func (runtime *commandRuntime) colorMode(current *lifecycle.Context, flags *sharedFlags) string {
+	if flags.color != "" {
+		return flags.color
+	}
+	return runtime.settings.Color.From(current.Values())
+}
+
+func collectURLs(inputs []string, stdin io.Reader) ([]string, error) {
+	var urls []string
+	for _, input := range inputs {
+		if input != "-" {
+			urls = append(urls, input)
+			continue
+		}
+		scanner := bufio.NewScanner(stdin)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			urls = append(urls, line)
+		}
+		if err := scanner.Err(); err != nil {
+			return nil, media.Wrap(media.ErrInvalidInput, "cli", "", "failed to read URLs from stdin", err)
+		}
+	}
+	if len(urls) == 0 {
+		return nil, media.New(media.ErrInvalidInput, "cli", "", "no URLs provided")
+	}
+	return urls, nil
+}
+
+func loadCookieFile(path string) (transport.CookieJar, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, media.Wrap(media.ErrInvalidInput, "cli", "", fmt.Sprintf("open cookies file %s", path), err)
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, 4<<20))
+	if err != nil {
+		return nil, media.Wrap(media.ErrInvalidInput, "cli", "", fmt.Sprintf("read cookies file %s", path), err)
+	}
+	jar := transport.NewMemoryCookieJar()
+	trimmed := strings.TrimSpace(string(data))
+	var entries []transport.CookieEntry
+	if strings.HasPrefix(trimmed, "{") {
+		entries, err = transport.ImportJSON(strings.NewReader(trimmed))
+	} else {
+		entries, err = transport.ImportNetscape(strings.NewReader(string(data)))
+	}
+	if err != nil {
+		return nil, err
+	}
+	jar.SetEntries(entries)
+	return jar, nil
+}
+
+func filterSites(sites []ytdlu.SiteInfo, query string) []ytdlu.SiteInfo {
+	normalized := strings.ToLower(strings.TrimSpace(query))
+	var filtered []ytdlu.SiteInfo
+	for _, site := range sites {
+		if normalized == "" {
+			filtered = append(filtered, site)
+			continue
+		}
+		matched := strings.Contains(strings.ToLower(site.Name), normalized) ||
+			strings.Contains(strings.ToLower(site.Description), normalized)
+		for _, domain := range site.Domains {
+			if strings.Contains(strings.ToLower(domain), normalized) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			filtered = append(filtered, site)
+		}
+	}
+	sort.Slice(filtered, func(first, second int) bool {
+		return filtered[first].Name < filtered[second].Name
+	})
+	return filtered
+}
+
+func formatCapabilities(capabilities media.Capabilities) string {
+	var labels []string
+	if capabilities.SupportsPipe {
+		labels = append(labels, "pipe")
+	}
+	if capabilities.SupportsResume {
+		labels = append(labels, "resume")
+	}
+	if capabilities.SupportsLive {
+		labels = append(labels, "live")
+	}
+	if capabilities.SupportsPlaylist {
+		labels = append(labels, "playlist")
+	}
+	if capabilities.SupportsAuth {
+		labels = append(labels, "auth")
+	}
+	if len(labels) == 0 {
+		return "-"
+	}
+	return strings.Join(labels, ",")
+}
+
+func formatNotes(entry media.Format) string {
+	var notes []string
+	if entry.IsCombined() {
+		notes = append(notes, "progressive")
+	} else if entry.IsAudioOnly() {
+		notes = append(notes, "audio only")
+	} else if entry.IsVideoOnly() {
+		notes = append(notes, "video only")
+	}
+	if entry.Bitrate > 0 {
+		notes = append(notes, fmt.Sprintf("%d kbps", entry.Bitrate/1000))
+	}
+	if entry.DRMProtected {
+		notes = append(notes, "DRM")
+	}
+	if len(notes) == 0 {
+		return "-"
+	}
+	return strings.Join(notes, ", ")
+}
+
+func writeMediaSummary(writer io.Writer, item *media.Media) {
+	fmt.Fprintf(writer, "Title:     %s\n", item.Title)
+	fmt.Fprintf(writer, "ID:        %s\n", item.ID)
+	fmt.Fprintf(writer, "Extractor: %s\n", item.Extractor)
+	if item.Uploader != "" {
+		fmt.Fprintf(writer, "Uploader:  %s\n", item.Uploader)
+	}
+	if item.Duration > 0 {
+		fmt.Fprintf(writer, "Duration:  %s\n", formatDurationShort(item.Duration))
+	}
+	if item.WebURL != "" {
+		fmt.Fprintf(writer, "URL:       %s\n", media.RedactURL(item.WebURL))
+	}
+	fmt.Fprintf(writer, "Formats:   %d\n", len(item.Formats))
+}
+
+func writeJSON(writer io.Writer, value any) error {
+	encoder := json.NewEncoder(writer)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(value)
+}
+
+func writeJSONLine(writer io.Writer, value any) error {
+	return json.NewEncoder(writer).Encode(value)
+}
+
+func parseAllowedContainer(raw string) (media.Container, error) {
+	normalized := media.NormalizeContainer(raw)
+	switch normalized {
+	case media.ContainerMKV, media.ContainerMPEGTS, media.ContainerWebM, media.ContainerMP4, media.Container("fmp4"):
+		return normalized, nil
+	default:
+		err := media.New(media.ErrInvalidInput, "cli", "", fmt.Sprintf("unsupported container %q", raw))
+		err.Hint = "Use one of: mkv, mpegts (ts), fmp4, webm, mp4"
+		return "", err
+	}
+}
+
+func parseSubtitleOptions(rawLanguages, rawFormat string) ([]string, string, error) {
+	var languages []string
+	for _, entry := range strings.Split(rawLanguages, ",") {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed != "" {
+			languages = append(languages, trimmed)
+		}
+	}
+	if len(languages) == 0 {
+		return nil, "", media.New(media.ErrInvalidInput, "cli", "", "subtitle language list must not be empty")
+	}
+	formatName := strings.ToLower(strings.TrimSpace(rawFormat))
+	if formatName == "" {
+		formatName = "vtt"
+	}
+	if formatName != "vtt" && formatName != "srt" {
+		err := media.New(media.ErrInvalidInput, "cli", "", fmt.Sprintf("unsupported subtitle format %q", rawFormat))
+		err.Hint = "Use 'vtt' or 'srt'"
+		return nil, "", err
+	}
+	return languages, formatName, nil
+}

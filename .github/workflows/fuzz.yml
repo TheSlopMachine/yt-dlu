@@ -1,0 +1,85 @@
+name: fuzz
+
+# Nightly and manual time-boxed fuzzing against untrusted parser boundaries.
+# Never runs on pull requests; seed corpora run as normal unit tests in validate.yml.
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_time:
+        description: 'Duration to fuzz each target (for example 30s, 60s, 5m)'
+        required: false
+        default: '60s'
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.package }}/${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: extract/manifest
+            target: FuzzParseM3U8
+          - package: extract/manifest
+            target: FuzzParseMPD
+          - package: format
+            target: FuzzParseSelector
+          - package: template
+            target: FuzzRenderTemplate
+          - package: extractor
+            target: FuzzMatchURL
+          - package: transport
+            target: FuzzParseCookies
+          - package: extract/meta
+            target: FuzzParseMeta
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Run fuzz target
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          FUZZ_TIME: ${{ inputs.fuzz_time || '60s' }}
+        run: |
+          set -euo pipefail
+          if ! go test -list "^${TARGET}$" "./${PACKAGE}" | grep -qx "${TARGET}"; then
+            echo "fuzz: target ${TARGET} not found in ./${PACKAGE}" >&2
+            exit 1
+          fi
+          go test -run='^$' -fuzz="^${TARGET}$" -fuzztime="${FUZZ_TIME}" "./${PACKAGE}"
+
+      - name: Upload fuzz failure corpus
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: ${{ matrix.package }}/testdata/fuzz/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Report summary
+        if: always()
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          FUZZ_TIME: ${{ inputs.fuzz_time || '60s' }}
+          JOB_STATUS: ${{ job.status }}
+        run: 'echo "fuzz (${PACKAGE}/${TARGET}, ${FUZZ_TIME}): ${JOB_STATUS}" >> "$GITHUB_STEP_SUMMARY"'
