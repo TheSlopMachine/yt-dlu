@@ -29,10 +29,11 @@ CMD_ENTRY := $(strip $(wildcard cmd/yt-dlu/*.go))
 
 LDFLAGS := -s -w -buildid= -X main.Version=$(VERSION) -X main.GitCommit=$(GIT_COMMIT) -X main.BuildTime=$(BUILD_TIME)
 
-.PHONY: help go-fmt go-fmt-check go-vet go-test go-test-race go-tidy mutation-test check-go build platforms clean
+.PHONY: help init-agents go-fmt go-fmt-check go-vet go-test go-test-race go-tidy mutation-test check-go build platforms clean
 
 help:
 	@echo "Targets:"
+	@echo "  init-agents    Link .claude/skills to ../.agents/skills offline"
 	@echo "  go-fmt         Format Go files with gofmt"
 	@echo "  go-fmt-check   Fail if any Go file needs gofmt"
 	@echo "  go-vet         Run go vet for host, Linux, macOS, FreeBSD, and Windows"
@@ -124,3 +125,6 @@ platforms:
 
 clean:
 	@rm -rf bin build dist
+
+init-agents:
+	go run ./scripts/initagents

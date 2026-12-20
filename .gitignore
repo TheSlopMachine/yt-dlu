@@ -42,3 +42,6 @@ netscape*.txt
 ._DS_Store
 .vscode/
 .idea/
+
+# Local agent symlinks
+.claude/skills
