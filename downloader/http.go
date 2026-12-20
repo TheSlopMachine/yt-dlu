@@ -64,7 +64,7 @@ func (downloader *HTTPDownloader) Open(ctx context.Context, request Request) (St
 	request = request.normalized()
 	refresher := newFormatRefresher(request.Format, request.Refresh, request.MaxRefreshAttempts)
 
-	initialResponse, activeFormat, err := downloader.openInitialResponse(ctx, request, refresher)
+	initialResponse, activeFormat, forcedRange, err := downloader.openInitialResponse(ctx, request, refresher)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +79,13 @@ func (downloader *HTTPDownloader) Open(ctx context.Context, request Request) (St
 		metadata.TotalBytes >= request.ChunkThreshold &&
 		request.Concurrency > 1 &&
 		!metadata.IsLive
+	if forcedRange && metadata.AcceptsRanges && metadata.TotalBytes > 0 && !metadata.IsLive {
+		// CDNs that reject bare GETs often cap individual byte-range requests (e.g. ~1 MiB).
+		if request.ChunkBytes > maxForcedRangeBytes {
+			request.ChunkBytes = maxForcedRangeBytes
+		}
+		useChunked = true
+	}
 
 	if useChunked {
 		// Close the probe body; chunk workers fetch exact bounded ranges.
@@ -90,11 +97,13 @@ func (downloader *HTTPDownloader) Open(ctx context.Context, request Request) (St
 	return newSequentialStreamReader(streamCtx, cancel, downloader.client, request, refresher, metadata, initialResponse.Body, request.StartByte), nil
 }
 
+const maxForcedRangeBytes = 1 << 20 // 1 MiB
+
 func (downloader *HTTPDownloader) openInitialResponse(
 	ctx context.Context,
 	request Request,
 	refresher *formatRefresher,
-) (*http.Response, media.Format, error) {
+) (*http.Response, media.Format, bool, error) {
 	forceRange := false
 	for attempt := 0; attempt <= request.MaxRetries; attempt++ {
 		version := refresher.currentVersion()
@@ -103,14 +112,14 @@ func (downloader *HTTPDownloader) openInitialResponse(
 		probeEnd := request.EndByte
 		if forceRange && probeEnd == 0 {
 			chunkSize := request.ChunkBytes
-			if chunkSize <= 0 {
-				chunkSize = 1 << 20
+			if chunkSize <= 0 || chunkSize > maxForcedRangeBytes {
+				chunkSize = maxForcedRangeBytes
 			}
 			probeEnd = request.StartByte + chunkSize - 1
 		}
 		httpRequest, err := buildRangeRequest(ctx, activeFormat, request.StartByte, probeEnd, includeRange)
 		if err != nil {
-			return nil, media.Format{}, err
+			return nil, media.Format{}, false, err
 		}
 
 		response, err := downloader.client.Do(httpRequest)
@@ -118,11 +127,11 @@ func (downloader *HTTPDownloader) openInitialResponse(
 			if attempt < request.MaxRetries && isRetryableTransportError(err) {
 				request.emit(media.EventRetry, "retrying initial HTTP request", media.Progress{Attempt: attempt + 1}, nil)
 				if sleepErr := sleepBackoff(ctx, attempt); sleepErr != nil {
-					return nil, media.Format{}, sleepErr
+					return nil, media.Format{}, false, sleepErr
 				}
 				continue
 			}
-			return nil, media.Format{}, err
+			return nil, media.Format{}, false, err
 		}
 
 		if response.StatusCode == http.StatusForbidden && !forceRange && request.StartByte == 0 && request.EndByte == 0 {
@@ -135,7 +144,7 @@ func (downloader *HTTPDownloader) openInitialResponse(
 			_ = response.Body.Close()
 			refreshed, refreshErr := refresher.refresh(ctx, version)
 			if refreshErr != nil {
-				return nil, media.Format{}, refreshErr
+				return nil, media.Format{}, false, refreshErr
 			}
 			request.emit(media.EventRefreshURL, "refreshed expired stream URL", media.Progress{Attempt: attempt + 1}, nil)
 			activeFormat = refreshed
@@ -143,7 +152,7 @@ func (downloader *HTTPDownloader) openInitialResponse(
 		}
 
 		if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent {
-			return response, activeFormat, nil
+			return response, activeFormat, forceRange, nil
 		}
 
 		status := response.StatusCode
@@ -151,14 +160,14 @@ func (downloader *HTTPDownloader) openInitialResponse(
 		if isTransientStatus(status) && attempt < request.MaxRetries {
 			request.emit(media.EventRetry, fmt.Sprintf("retrying HTTP status %d", status), media.Progress{Attempt: attempt + 1}, nil)
 			if sleepErr := sleepBackoff(ctx, attempt); sleepErr != nil {
-				return nil, media.Format{}, sleepErr
+				return nil, media.Format{}, false, sleepErr
 			}
 			continue
 		}
 
-		return nil, media.Format{}, mapHTTPStatusError(activeFormat.URL, status)
+		return nil, media.Format{}, false, mapHTTPStatusError(activeFormat.URL, status)
 	}
-	return nil, media.Format{}, media.New(media.ErrExhausted, "http", request.Format.URL, "exhausted retries opening HTTP stream")
+	return nil, media.Format{}, false, media.New(media.ErrExhausted, "http", request.Format.URL, "exhausted retries opening HTTP stream")
 }
 
 func buildRangeRequest(ctx context.Context, format media.Format, startByte, endByte int64, includeRange bool) (*http.Request, error) {

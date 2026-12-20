@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	defaultFormatSelector = "best"
+	defaultFormatSelector = "bestvideo+bestaudio/best"
 	defaultOutputTemplate = "{{title}} [{{id}}].{{extension}}"
 	defaultMaxEmbedDepth  = 3
 )

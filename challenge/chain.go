@@ -47,12 +47,24 @@ func NewChain(extractorName string, planCache *PlanCache, warnings WarningReport
 // NewDefaultChain wires the native fast-path plus all detected sandboxed external runtimes.
 // Bun is excluded unless options.AllowBun is explicitly true.
 func NewDefaultChain(options ChainOptions) *Chain {
-	solvers := make([]ChallengeSolver, 0, 4+len(options.ExtraSolvers))
+	solvers := make([]ChallengeSolver, 0, 5+len(options.ExtraSolvers))
 	solvers = append(solvers, NewNativeSolver(options.Cache))
 	solvers = append(solvers, options.ExtraSolvers...)
 
+	if options.Builder == nil {
+		if ejsSolver := NewEJSSolver(EJSOptions{
+			PlanCache: options.Cache,
+			AllowBun:  options.AllowBun,
+		}); ejsSolver != nil {
+			solvers = append(solvers, ejsSolver)
+		}
+	}
+
 	for _, runtimeInfo := range DetectRuntimes() {
 		if runtimeInfo.Kind == RuntimeBun && !options.AllowBun {
+			continue
+		}
+		if options.Builder == nil {
 			continue
 		}
 		solvers = append(solvers, NewSubprocessSolver(SubprocessOptions{

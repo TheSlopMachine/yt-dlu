@@ -138,7 +138,7 @@ func (flags *sharedFlags) effectiveSelector(defaultSelector string) string {
 	if defaultSelector != "" {
 		return defaultSelector
 	}
-	return "best"
+	return "bestvideo+bestaudio/best"
 }
 
 func (runtime *commandRuntime) configureRoot(command *cobra.Command) {

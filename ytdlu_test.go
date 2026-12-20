@@ -133,6 +133,7 @@ func TestClientResolvePlanStreamDownloadAndList(t *testing.T) {
 
 	client, err := ytdlu.New(
 		ytdlu.WithRegistry(registry),
+		ytdlu.WithFormatSelector("best"),
 		ytdlu.WithEvents(observer),
 		ytdlu.WithUserAgent("yt-dlu-test/1.0"),
 		ytdlu.WithBufferBytes(4<<20),
@@ -227,7 +228,10 @@ func TestClientResolvePlanStreamDownloadAndList(t *testing.T) {
 
 func TestClientValidationAndCancellation(t *testing.T) {
 	registry := extractor.NewRegistry()
-	client, err := ytdlu.New(ytdlu.WithRegistry(registry))
+	client, err := ytdlu.New(
+		ytdlu.WithRegistry(registry),
+		ytdlu.WithFormatSelector("best"),
+	)
 	if err != nil {
 		t.Fatalf("New failed: %v", err)
 	}
@@ -292,6 +296,7 @@ func TestClientArchiveSidecarsAndSubtitles(t *testing.T) {
 	solver := challenge.NewNativeSolver(nil)
 	client, err := ytdlu.New(
 		ytdlu.WithRegistry(registry),
+		ytdlu.WithFormatSelector("best"),
 		ytdlu.WithArchive(archiveStore),
 		ytdlu.WithMetadataSidecar(true),
 		ytdlu.WithChaptersSidecar(true),

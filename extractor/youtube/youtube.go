@@ -24,10 +24,12 @@ import (
 const extractorName = "youtube"
 
 var (
-	videoIDPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
-	playerIDPattern  = regexp.MustCompile(`/s/player/([A-Za-z0-9_-]+)/`)
-	shortPathPattern = regexp.MustCompile(`^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})`)
-	handlePattern    = regexp.MustCompile(`^/(@[A-Za-z0-9_.-]+|channel/[A-Za-z0-9_-]+|c/[A-Za-z0-9_.-]+)`)
+	videoIDPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+	playerIDPattern    = regexp.MustCompile(`/s/player/([A-Za-z0-9_-]+)/`)
+	shortPathPattern   = regexp.MustCompile(`^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})`)
+	handlePattern      = regexp.MustCompile(`^/(@[A-Za-z0-9_.-]+|channel/[A-Za-z0-9_-]+|c/[A-Za-z0-9_.-]+)`)
+	visitorDataPattern = regexp.MustCompile(`"VISITOR_DATA"\s*:\s*"([^"]+)"`)
+	stsPattern         = regexp.MustCompile(`(?:signatureTimestamp|sts)\s*[:=]\s*(\d{4,6})`)
 )
 
 // Options configures optional challenge solving, PO tokens, and client selection.
@@ -235,20 +237,48 @@ func (site *YouTube) Extract(
 		return nil, err
 	}
 	if len(formats) == 0 && !drmOnly {
-		// Modern watch-page web responses often omit direct stream URLs; try mobile InnerTube clients.
-		for _, fallbackName := range []string{"android", "ios"} {
+		// Modern watch-page web responses often omit direct stream URLs.
+		// Follow yt-dlp's client order: tv_samsung (with /tv config + JS solver) -> visionos -> android -> ios.
+		visitorData := extractVisitorData(pageBytes)
+		var fallbackNames []string
+		if site.solver != nil || dependencies.ChallengeSolver != nil {
+			fallbackNames = append(fallbackNames, "tv_samsung")
+		}
+		fallbackNames = append(fallbackNames, "visionos", "android", "ios")
+
+		for _, fallbackName := range fallbackNames {
 			fallbackProfile, exists := profiles[fallbackName]
 			if !exists {
 				continue
 			}
-			fallbackResponse, fallbackErr := fetchInnerTubePlayer(ctx, dependencies, target.ID, fallbackProfile)
+			activeVisitorData := visitorData
+			activePlayerURL := playerURL
+			activePlayerID := playerID
+			signatureTimestamp := 0
+
+			if fallbackProfile.ConfigURL != "" {
+				if cfgBytes, _, cfgErr := extractor.FetchBytes(ctx, dependencies, extractorName, fallbackProfile.ConfigURL, []media.Header{{Name: "User-Agent", Value: fallbackProfile.UserAgent}}); cfgErr == nil {
+					if v := extractVisitorData(cfgBytes); v != "" {
+						activeVisitorData = v
+					}
+					if pURL := extractPlayerURL(cfgBytes); pURL != "" {
+						activePlayerURL = pURL
+						activePlayerID = extractPlayerID(pURL)
+					}
+				}
+			}
+			if fallbackProfile.RequiresJS && activePlayerURL != "" {
+				signatureTimestamp = fetchSignatureTimestamp(ctx, dependencies, activePlayerURL, activePlayerID, site.planCache)
+			}
+
+			fallbackResponse, fallbackErr := fetchInnerTubePlayer(ctx, dependencies, target.ID, fallbackProfile, activeVisitorData, signatureTimestamp)
 			if fallbackErr != nil {
 				continue
 			}
 			if checkPlayability(fallbackResponse, target.URL) != nil {
 				continue
 			}
-			fallbackFormats, fallbackDRMOnly, extractErr := site.extractFormats(ctx, dependencies, fallbackResponse, target, playerURL, playerID, poToken, fallbackProfile.UserAgent)
+			fallbackFormats, fallbackDRMOnly, extractErr := site.extractFormats(ctx, dependencies, fallbackResponse, target, activePlayerURL, activePlayerID, poToken, fallbackProfile.UserAgent)
 			if extractErr != nil {
 				continue
 			}
@@ -803,6 +833,8 @@ func fetchInnerTubePlayer(
 	dependencies extractor.Dependencies,
 	videoID string,
 	profile ClientProfile,
+	visitorData string,
+	signatureTimestamp int,
 ) (any, error) {
 	if dependencies.Transport == nil {
 		return nil, media.New(media.ErrInvalidInput, extractorName, "", "transport is nil")
@@ -813,18 +845,39 @@ func fetchInnerTubePlayer(
 		"hl":            "en",
 		"gl":            "US",
 	}
+	if visitorData != "" {
+		clientPayload["visitorData"] = visitorData
+	}
 	if profile.AndroidSDK > 0 {
 		clientPayload["androidSdkVersion"] = profile.AndroidSDK
+	}
+	if profile.DeviceMake != "" {
+		clientPayload["deviceMake"] = profile.DeviceMake
 	}
 	if profile.DeviceModel != "" {
 		clientPayload["deviceModel"] = profile.DeviceModel
 	}
-	bodyBytes, err := json.Marshal(map[string]any{
+	if profile.OSName != "" {
+		clientPayload["osName"] = profile.OSName
+	}
+	if profile.OSVersion != "" {
+		clientPayload["osVersion"] = profile.OSVersion
+	}
+	payload := map[string]any{
 		"context":        map[string]any{"client": clientPayload},
 		"videoId":        videoID,
 		"contentCheckOk": true,
 		"racyCheckOk":    true,
-	})
+	}
+	if signatureTimestamp > 0 {
+		payload["playbackContext"] = map[string]any{
+			"contentPlaybackContext": map[string]any{
+				"html5Preference":    "HTML5_PREF_WANTS",
+				"signatureTimestamp": signatureTimestamp,
+			},
+		}
+	}
+	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -836,6 +889,9 @@ func fetchInnerTubePlayer(
 	request.Header.Set("Content-Type", "application/json")
 	if profile.UserAgent != "" {
 		request.Header.Set("User-Agent", profile.UserAgent)
+	}
+	if visitorData != "" {
+		request.Header.Set("X-Goog-Visitor-Id", visitorData)
 	}
 	response, err := dependencies.Transport.Do(request)
 	if err != nil {
@@ -850,6 +906,44 @@ func fetchInnerTubePlayer(
 		return nil, err
 	}
 	return jsonpath.Decode(raw)
+}
+
+func extractVisitorData(pageBytes []byte) string {
+	if matches := visitorDataPattern.FindSubmatch(pageBytes); len(matches) >= 2 {
+		return string(matches[1])
+	}
+	return ""
+}
+
+func fetchSignatureTimestamp(
+	ctx context.Context,
+	dependencies extractor.Dependencies,
+	playerURL string,
+	playerID string,
+	planCache *challenge.PlanCache,
+) int {
+	var script []byte
+	if planCache != nil && playerID != "" {
+		if cached, _, ok := planCache.GetScript(playerID, "base"); ok {
+			script = cached
+		}
+	}
+	if len(script) == 0 {
+		fetched, _, err := extractor.FetchBytes(ctx, dependencies, extractorName, playerURL, nil)
+		if err != nil {
+			return 0
+		}
+		script = fetched
+		if planCache != nil && playerID != "" {
+			planCache.SetScript(playerID, "base", script, "")
+		}
+	}
+	if matches := stsPattern.FindSubmatch(script); len(matches) >= 2 {
+		if value, err := strconv.Atoi(string(matches[1])); err == nil {
+			return value
+		}
+	}
+	return 0
 }
 
 func firstNonEmpty(values ...string) string {

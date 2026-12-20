@@ -42,7 +42,7 @@ func NewSettings() *Settings {
 	return &Settings{
 		Schema: schema,
 		DefaultFormat: configuration.Add(schema, configuration.Text(
-			"DEFAULT_FORMAT", "best",
+			"DEFAULT_FORMAT", "bestvideo+bestaudio/best",
 			configuration.Description("ytdlu.config.default_format"),
 		)),
 		OutputDir: configuration.Add(schema, configuration.Text(
