@@ -21,6 +21,7 @@ type Settings struct {
 	RateLimit        *configuration.Key[string]
 	ProxyURL         *configuration.Key[string]
 	ProxyPoolEnabled *configuration.Key[bool]
+	ProxyPoolFile    *configuration.Key[string]
 	CookiesFile      *configuration.Key[string]
 	UserAgent        *configuration.Key[string]
 	FFmpegPath       *configuration.Key[string]
@@ -79,6 +80,11 @@ func NewSettings() *Settings {
 		ProxyPoolEnabled: configuration.Add(schema, configuration.Boolean(
 			"PROXY_POOL_ENABLED", false,
 			configuration.Description("ytdlu.config.proxy_pool_enabled"),
+		)),
+		ProxyPoolFile: configuration.Add(schema, configuration.Text(
+			"PROXY_POOL_FILE", "",
+			configuration.Optional(),
+			configuration.Description("ytdlu.config.proxy_pool_file"),
 		)),
 		CookiesFile: configuration.Add(schema, configuration.Path(
 			"COOKIES_FILE", directories.Configuration, "cookies.txt",

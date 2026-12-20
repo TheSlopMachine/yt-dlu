@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"os/exec"
 	"strings"
 	"sync"
@@ -17,9 +18,9 @@ import (
 // ExternalDownloader delegates streaming protocols without a native Go reader
 // (such as RTMP/RTMPS/RTMPE) to an external binary like ffmpeg using strict argument slices.
 type ExternalDownloader struct {
-	executable string
-	protocols  []media.Protocol
-	buildArgs  func(format media.Format) []string
+	executable     string
+	protocols      []media.Protocol
+	buildArguments func(format media.Format) []string
 }
 
 // NewExternalFFmpegDownloader creates an external downloader delegating RTMP/RTMPS/RTMPE to ffmpeg.
@@ -35,7 +36,7 @@ func NewExternalFFmpegDownloader(ffmpegPath string) *ExternalDownloader {
 			media.ProtocolRTMPS,
 			media.ProtocolRTMPE,
 		},
-		buildArgs: func(format media.Format) []string {
+		buildArguments: func(format media.Format) []string {
 			return []string{
 				"-hide_banner",
 				"-loglevel", "error",
@@ -77,6 +78,9 @@ func (downloader *ExternalDownloader) Open(ctx context.Context, request Request)
 	if request.Format.URL == "" {
 		return nil, media.New(media.ErrInvalidInput, downloader.Name(), "", "stream URL is empty")
 	}
+	if err := downloader.validateScheme(request.Format.URL); err != nil {
+		return nil, err
+	}
 	binaryPath, err := exec.LookPath(downloader.executable)
 	if err != nil {
 		failure := media.Wrap(media.ErrExternalTool, downloader.Name(), request.Format.URL, "required external downloader binary not found: "+downloader.executable, err)
@@ -84,9 +88,10 @@ func (downloader *ExternalDownloader) Open(ctx context.Context, request Request)
 		return nil, failure
 	}
 
-	arguments := downloader.buildArgs(request.Format)
+	arguments := downloader.buildArguments(request.Format)
 	cmdCtx, cancel := context.WithCancel(ctx)
 	command := exec.CommandContext(cmdCtx, binaryPath, arguments...)
+	configureExternalProcessGroup(command)
 	var stderr bytes.Buffer
 	command.Stderr = &limitedWriter{buffer: &stderr, limit: 16 << 10}
 
@@ -191,4 +196,18 @@ func (writer *limitedWriter) Write(input []byte) (int, error) {
 		return len(input), nil
 	}
 	return writer.buffer.Write(input)
+}
+
+func (downloader *ExternalDownloader) validateScheme(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme == "" {
+		return media.New(media.ErrInvalidInput, downloader.Name(), rawURL, "invalid external stream URL")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	for _, allowed := range downloader.protocols {
+		if scheme == string(allowed) {
+			return nil
+		}
+	}
+	return media.New(media.ErrInvalidInput, downloader.Name(), rawURL, "URL scheme is not allowed for external downloader: "+scheme)
 }

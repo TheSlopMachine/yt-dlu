@@ -394,3 +394,62 @@ func TestArchiveSidecarAndContainerValidation(t *testing.T) {
 		t.Fatalf("second archived get exit=%d stderr=%s", secondResult.Code, secondResult.Errors)
 	}
 }
+
+func TestProxyPoolFlagsAndValidation(t *testing.T) {
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+
+	poolDir := t.TempDir()
+	emptyFile := filepath.Join(poolDir, "empty.txt")
+	if err := os.WriteFile(emptyFile, []byte("# only comments\n\n"), 0o600); err != nil {
+		t.Fatalf("write empty pool file: %v", err)
+	}
+	validFile := filepath.Join(poolDir, "proxies.txt")
+	if err := os.WriteFile(validFile, []byte("# local test pool\nhttp://127.0.0.1:8080\nsocks5://127.0.0.1:1080\n"), 0o600); err != nil {
+		t.Fatalf("write valid pool file: %v", err)
+	}
+
+	// Conflicting --proxy and --proxy-pool fails closed with exit code 2.
+	conflictResult := lifecycletest.Run(t, program, "info",
+		"--proxy", "http://127.0.0.1:8080",
+		"--proxy-pool", validFile,
+		"https://example.com/clip.mp4",
+	)
+	if conflictResult.Code != ExitUsage {
+		t.Fatalf("proxy conflict exit=%d, want %d (stderr=%s)", conflictResult.Code, ExitUsage, conflictResult.Errors)
+	}
+
+	// Empty pool file fails closed with exit code 2.
+	emptyResult := lifecycletest.Run(t, program, "info",
+		"--proxy-pool", emptyFile,
+		"https://example.com/clip.mp4",
+	)
+	if emptyResult.Code != ExitUsage {
+		t.Fatalf("empty pool exit=%d, want %d (stderr=%s)", emptyResult.Code, ExitUsage, emptyResult.Errors)
+	}
+
+	// Missing pool file fails closed with exit code 2.
+	missingResult := lifecycletest.Run(t, program, "info",
+		"--proxy-pool", filepath.Join(poolDir, "missing.txt"),
+		"https://example.com/clip.mp4",
+	)
+	if missingResult.Code != ExitUsage {
+		t.Fatalf("missing pool exit=%d, want %d (stderr=%s)", missingResult.Code, ExitUsage, missingResult.Errors)
+	}
+
+	// Valid pool file parses comments/dedups and initializes adapter cleanly.
+	entries, err := loadProxyPoolFile(validFile)
+	if err != nil {
+		t.Fatalf("loadProxyPoolFile failed: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 proxy entries, got %d: %v", len(entries), entries)
+	}
+	adapter, err := buildProxyPoolAdapter(validFile, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("buildProxyPoolAdapter failed: %v", err)
+	}
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("adapter.Close failed: %v", err)
+	}
+}

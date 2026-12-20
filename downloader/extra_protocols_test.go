@@ -130,4 +130,15 @@ func TestExternalDownloaderMissingBinaryAndDRM(test *testing.T) {
 	if !errors.Is(err, media.ErrDRMProtected) {
 		test.Fatalf("expected ErrDRMProtected on DRM RTMP format, got %v", err)
 	}
+
+	_, err = external.Open(context.Background(), Request{
+		Format: media.Format{
+			ID:       "bad-scheme",
+			URL:      "file:///etc/passwd",
+			Protocol: media.ProtocolRTMP,
+		},
+	})
+	if !errors.Is(err, media.ErrInvalidInput) {
+		test.Fatalf("expected ErrInvalidInput for disallowed scheme file://, got %v", err)
+	}
 }

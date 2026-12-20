@@ -27,42 +27,44 @@ import (
 )
 
 type sharedFlags struct {
-	format         string
-	audioOnly      bool
-	output         string
-	directory      string
-	container      string
-	archivePath    string
-	writeInfoJSON  bool
-	writeChapters  bool
-	subtitles      string
-	subtitleFormat string
-	overwrite      bool
-	resume         bool
-	noResume       bool
-	printPath      bool
-	items          string
-	limit          int
-	reverse        bool
-	flat           bool
-	yesPlaylist    bool
-	noPlaylist     bool
-	proxy          string
-	cookies        string
-	headers        []string
-	rateLimit      string
-	timeout        time.Duration
-	retries        int
-	concurrency    int
-	userAgent      string
-	jsonOutput     bool
-	jsonlOutput    bool
-	quiet          bool
-	verbose        bool
-	noProgress     bool
-	color          string
-	dryRun         bool
-	failFast       bool
+	format          string
+	audioOnly       bool
+	output          string
+	directory       string
+	container       string
+	archivePath     string
+	writeInfoJSON   bool
+	writeChapters   bool
+	subtitles       string
+	subtitleFormat  string
+	overwrite       bool
+	resume          bool
+	noResume        bool
+	printPath       bool
+	items           string
+	limit           int
+	reverse         bool
+	flat            bool
+	yesPlaylist     bool
+	noPlaylist      bool
+	proxy           string
+	proxyPool       string
+	proxyPoolSticky time.Duration
+	cookies         string
+	headers         []string
+	rateLimit       string
+	timeout         time.Duration
+	retries         int
+	concurrency     int
+	userAgent       string
+	jsonOutput      bool
+	jsonlOutput     bool
+	quiet           bool
+	verbose         bool
+	noProgress      bool
+	color           string
+	dryRun          bool
+	failFast        bool
 }
 
 func (flags *sharedFlags) bindSelectionFlags(command *cobra.Command) {
@@ -102,6 +104,8 @@ func (flags *sharedFlags) bindCollectionFlags(command *cobra.Command) {
 func (flags *sharedFlags) bindNetworkFlags(command *cobra.Command) {
 	set := command.Flags()
 	set.StringVar(&flags.proxy, "proxy", "", text.T("ytdlu.flag.proxy"))
+	set.StringVar(&flags.proxyPool, "proxy-pool", "", text.T("ytdlu.flag.proxy_pool"))
+	set.DurationVar(&flags.proxyPoolSticky, "proxy-pool-sticky", 0, text.T("ytdlu.flag.proxy_pool_sticky"))
 	set.StringVar(&flags.cookies, "cookies", "", text.T("ytdlu.flag.cookies"))
 	set.StringArrayVar(&flags.headers, "header", nil, text.T("ytdlu.flag.header"))
 	set.StringVar(&flags.rateLimit, "rate-limit", "", text.T("ytdlu.flag.rate_limit"))
@@ -310,7 +314,36 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 	if flags.proxy != "" {
 		proxyURL = flags.proxy
 	}
-	if proxyURL != "" {
+	proxyPoolFile := settings.ProxyPoolFile.From(values)
+	if flags.proxyPool != "" {
+		proxyPoolFile = flags.proxyPool
+	}
+	if flags.proxy != "" && flags.proxyPool != "" {
+		err := media.New(media.ErrInvalidInput, "cli", "", "cannot combine --proxy and --proxy-pool")
+		err.Hint = "Pass either --proxy <url> or --proxy-pool <file>, not both"
+		return nil, nil, err
+	}
+	if proxyURL != "" && proxyPoolFile != "" && flags.proxy == "" && flags.proxyPool == "" {
+		err := media.New(media.ErrInvalidInput, "cli", "", "cannot configure both YT_DLU_PROXY_URL and YT_DLU_PROXY_POOL_FILE")
+		err.Hint = "Unset one of the proxy settings"
+		return nil, nil, err
+	}
+	if flags.proxyPool != "" {
+		proxyURL = ""
+	} else if flags.proxy != "" {
+		proxyPoolFile = ""
+	}
+	if proxyPoolFile != "" {
+		if expanded, expandErr := directories.ExpandPath(proxyPoolFile); expandErr == nil {
+			proxyPoolFile = expanded
+		}
+		adapter, err := buildProxyPoolAdapter(proxyPoolFile, flags.proxyPoolSticky)
+		if err != nil {
+			return nil, nil, err
+		}
+		closers = append(closers, func() { _ = adapter.Close() })
+		options = append(options, ytdlu.WithProxyProvider(adapter))
+	} else if proxyURL != "" {
 		provider, err := transport.NewStaticProxyProvider(proxyURL, runtime.lookupEnv("NO_PROXY"), timeout, false)
 		if err != nil {
 			return nil, nil, err

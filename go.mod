@@ -3,7 +3,9 @@ module github.com/TheSlopMachine/yt-dlu
 go 1.27.1
 
 require (
+	github.com/TheSlopMachine/gopher-lua v1.2.0
 	github.com/TheSlopMachine/lifecycle v1.0.1
+	github.com/TheSlopMachine/proxypool/v2 v2.1.2
 	github.com/spf13/cobra v1.8.0
 	golang.org/x/term v0.48.0
 )

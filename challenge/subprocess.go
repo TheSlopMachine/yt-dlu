@@ -259,12 +259,7 @@ func (solver *SubprocessSolver) EvalRaw(ctx context.Context, scriptSource string
 
 	command := exec.CommandContext(runContext, solver.runtime.Path, arguments...)
 	command.Env = scrubbedEnvironment()
-	command.Cancel = func() error {
-		if command.Process != nil {
-			return command.Process.Kill()
-		}
-		return nil
-	}
+	configureProcessGroup(command)
 	if stdinPayload != "" {
 		command.Stdin = strings.NewReader(stdinPayload)
 	}
