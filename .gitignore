@@ -1,0 +1,44 @@
+# Compiled binaries and archives
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/build/
+/dist/
+/out/
+/yt-dlu
+
+# Test binaries and profiles
+*.test
+*.out
+*.prof
+coverage.*
+*.coverprofile
+profile.cov
+
+# Mutation testing reports
+mutation-report*.json
+mutation-plan.json
+
+# Download leftovers and local state
+*.part
+*.yt-dlu.part
+*.yt-dlu.state
+
+# Local Go workspace leftovers
+go.work
+go.work.sum
+
+# Environment and local secrets
+.env
+.env.local
+cookies*.txt
+netscape*.txt
+
+# OS and editor files
+.DS_Store
+._DS_Store
+.vscode/
+.idea/

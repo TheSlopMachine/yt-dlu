@@ -1,0 +1,176 @@
+name: mutation
+
+# Reusable by release.yml. Callers pass the diff base because inside a called
+# workflow github.event.before does not refer to the previous release tag.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - '.gremlins.yaml'
+      - '.github/workflows/mutation.yml'
+      - '.github/actions/**'
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_call:
+    inputs:
+      base:
+        description: 'Git ref to diff against (empty mutates default packages in full)'
+        required: false
+        default: ''
+        type: string
+      packages:
+        description: 'Space-separated packages to mutate (empty uses defaults)'
+        required: false
+        default: ''
+        type: string
+      threshold:
+        description: 'Minimum mutation efficacy threshold (0-100)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Run dry-run without executing tests'
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'Git ref to diff against (empty mutates default packages in full)'
+        required: false
+        default: ''
+        type: string
+      packages:
+        description: 'Space-separated packages to mutate (empty uses defaults)'
+        required: false
+        default: ''
+        type: string
+      threshold:
+        description: 'Minimum mutation efficacy threshold (0-100)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Run dry-run without executing tests'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+jobs:
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Check for Go sources
+        id: sources
+        run: |
+          if find . -path './.git' -prune -o -path './docs' -prune -o -name '*.go' -print -quit | grep -q .; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "mutation: skipped (no .go files yet)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Cache gremlins binary
+        if: steps.sources.outputs.present == 'true'
+        id: gremlins-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/gremlins
+          key: ${{ runner.os }}-gremlins-v0.8.0-go-${{ hashFiles('go.mod') }}
+
+      - name: Install gremlins
+        if: steps.sources.outputs.present == 'true' && steps.gremlins-cache.outputs.cache-hit != 'true'
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
+
+      - name: Expose Go bin on PATH
+        if: steps.sources.outputs.present == 'true'
+        run: echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      - name: Run mutation tests
+        if: steps.sources.outputs.present == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          INPUT_THRESHOLD: ${{ inputs.threshold }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # Cap memory at half of runner RAM without swap so an unbounded mutant
+          # loop kills only the test process instead of the runner itself.
+          if [ -f /sys/fs/cgroup/memory.max ]; then
+            limit=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) * 1024 / 2 ))
+            cgroup=/sys/fs/cgroup/mutation
+            sudo mkdir -p "$cgroup"
+            sudo sh -c "echo $limit > $cgroup/memory.max && echo 0 > $cgroup/memory.swap.max && echo $$ > $cgroup/cgroup.procs"
+            echo "mutation tests run in $cgroup with memory.max $(cat "$cgroup/memory.max")"
+          fi
+          base_ref="$INPUT_BASE"
+          if [ -z "$base_ref" ] && [ "$EVENT_NAME" = "push" ]; then
+            base_ref="$EVENT_BEFORE"
+            if [ -z "$base_ref" ] || [ "$base_ref" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${base_ref}^{commit}" 2>/dev/null; then
+              if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                base_ref="HEAD~1"
+              else
+                base_ref=""
+              fi
+            fi
+          fi
+          make mutation-test \
+            MUTATION_DIFF="$base_ref" \
+            MUTATION_PACKAGES="$INPUT_PACKAGES" \
+            MUTATION_THRESHOLD="$INPUT_THRESHOLD" \
+            MUTATION_DRY_RUN="$INPUT_DRY_RUN" \
+            MUTATION_OUTPUT=mutation-report.json
+
+      - name: Upload mutation report
+        if: always() && steps.sources.outputs.present == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report
+          path: mutation-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Report summary
+        if: always() && steps.sources.outputs.present == 'true'
+        run: |
+          if [ -f mutation-report.json ]; then
+            {
+              echo "### Mutation testing (${{ job.status }})"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|---|---|"
+              jq -r '
+                "| Efficacy | \((.test_efficacy // 0) | tostring)% |",
+                "| Mutator coverage | \((.mutations_coverage // 0) | tostring)% |",
+                "| Mutants total | \(.mutants_total // 0) |",
+                "| Mutants killed | \(.mutants_killed // 0) |",
+                "| Mutants lived | \(.mutants_lived // 0) |",
+                "| Not viable | \(.mutants_not_viable // 0) |",
+                "| Not covered | \(.mutants_not_covered // 0) |",
+                "| Elapsed | \((.elapsed_time // 0) | tostring)s |"
+              ' mutation-report.json
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "mutation: ${{ job.status }} (no report generated)" >> "$GITHUB_STEP_SUMMARY"
+          fi

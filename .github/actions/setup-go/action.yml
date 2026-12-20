@@ -1,0 +1,13 @@
+name: Setup Go
+description: Install the Go toolchain pinned in go.mod and cache Go modules.
+runs:
+  using: composite
+  steps:
+    - name: Setup Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+        cache: true
+        cache-dependency-path: |
+          go.mod
+          go.sum

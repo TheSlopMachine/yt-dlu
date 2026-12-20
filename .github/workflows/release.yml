@@ -1,0 +1,191 @@
+name: release
+
+# A tag push runs validation, mutation testing, and cross-platform builds.
+# publish needs all three, so a failed suite publishes nothing. A manual run
+# checks the same gates and builds without publishing.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+      - 'v*.*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  previous-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the previous release tag
+        id: find
+        run: |
+          if tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null); then
+            echo "Mutation covers the changes since $tag." >> "$GITHUB_STEP_SUMMARY"
+          else
+            tag=""
+            echo "No earlier release tag: mutation covers the default packages in full." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  validate:
+    uses: ./.github/workflows/validate.yml
+    permissions:
+      contents: read
+
+  mutation:
+    needs: previous-release
+    uses: ./.github/workflows/mutation.yml
+    permissions:
+      contents: read
+    with:
+      base: ${{ needs.previous-release.outputs.tag }}
+
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      platforms: ${{ steps.list.outputs.list }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List platforms
+        id: list
+        run: echo "list=$(make platforms | jq -R -c '[splits(" +")]')" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        platform: ${{ fromJSON(needs.prepare.outputs.platforms) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Build and package ${{ matrix.platform }}
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ ! -d cmd/yt-dlu ] || ! find cmd/yt-dlu -maxdepth 1 -name '*.go' -print -quit | grep -q .; then
+            echo "release: ./cmd/yt-dlu has no Go source files yet" >&2
+            exit 1
+          fi
+          target_os="${PLATFORM%/*}"
+          target_arch="${PLATFORM#*/}"
+          directory_name="${target_os}_${target_arch}"
+          binary_name="yt-dlu"
+          if [ "$target_os" = "windows" ]; then
+            binary_name="yt-dlu.exe"
+          fi
+          output_directory="build/release/${directory_name}"
+          mkdir -p "$output_directory"
+          git_commit="$(git rev-parse --short HEAD)"
+          build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-s -w -buildid= -X main.Version=${VERSION} -X main.GitCommit=${git_commit} -X main.BuildTime=${build_time}"
+          CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" go build -trimpath -ldflags "$ldflags" -o "${output_directory}/${binary_name}" ./cmd/yt-dlu
+          # Match lifecycle/packaging.AssetName: yt-dlu_<goos>_<goarch>.zip with the binary at archive root.
+          archive_name="yt-dlu_${directory_name}.zip"
+          (cd "$output_directory" && zip -9 -j "$archive_name" "$binary_name")
+          rm -f "${output_directory}/${binary_name}"
+          checksum="$(sha256sum "${output_directory}/${archive_name}" | awk '{print $1}')"
+          echo "${checksum}  ${directory_name}/${archive_name}" > "build/release/checksums.txt"
+
+      - name: Upload build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ strategy.job-index }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            build/release/*/*.zip
+            build/release/checksums.txt
+
+  # Only a tag push publishes: a manual run, even on a tag, never touches an
+  # existing release.
+  publish:
+    needs: [validate, mutation, build]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: build/release
+
+      - name: Merge checksums
+        working-directory: build/release
+        run: |
+          cat build-*/checksums.txt | LC_ALL=C sort > checksums.txt
+          cat checksums.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: build/release/**/*.zip
+
+      # Immutable releases freeze a release once it is published, so assets go
+      # up while the release is still a draft.
+      - name: Create draft release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            build/release/**/*.zip
+            build/release/checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+      # Uncomment when yt-dlu is added to TheSlopMachine/llm-packages.
+      # - name: Update package repositories
+      #   env:
+      #     GH_TOKEN: ${{ secrets.PACKAGES_DISPATCH_TOKEN }}
+      #   run: gh api repos/TheSlopMachine/llm-packages/dispatches -f event_type=release
