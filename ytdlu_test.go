@@ -21,6 +21,7 @@ import (
 	"github.com/TheSlopMachine/yt-dlu/extractor"
 	"github.com/TheSlopMachine/yt-dlu/media"
 	"github.com/TheSlopMachine/yt-dlu/pipeline/archive"
+	"github.com/TheSlopMachine/yt-dlu/pipeline/ffmpeg"
 )
 
 type stubExtractor struct {
@@ -471,5 +472,178 @@ func TestClientDualStreamFFmpegPipeAndFileMux(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Fatalf("expected temp track files cleaned up, found %d entries", len(entries))
+	}
+}
+
+func TestClientAudioFormatAndMetadataEmbedding(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not installed")
+	}
+
+	temporaryDirectory := t.TempDir()
+	sampleMP4 := filepath.Join(temporaryDirectory, "sample.mp4")
+	generateCommand := exec.Command(ffmpegPath, "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-y", sampleMP4)
+	if output, err := generateCommand.CombinedOutput(); err != nil {
+		t.Skipf("unable to generate sample mp4: %v (%s)", err, string(output))
+	}
+	mediaBytes, err := os.ReadFile(sampleMP4)
+	if err != nil {
+		t.Fatalf("read sample mp4: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "video/mp4")
+		_, _ = writer.Write(mediaBytes)
+	}))
+	defer server.Close()
+
+	stub := &stubExtractor{
+		name:     "stub",
+		domain:   "example.test",
+		mediaURL: server.URL + "/video.mp4",
+		chapters: []media.Chapter{{Title: "Opening", Start: 0, End: 500 * time.Millisecond}},
+	}
+	registry := extractor.NewRegistry()
+	if err := registry.Register(func() extractor.Extractor { return stub }, extractor.SiteInfo{Name: stub.name, Domains: []string{stub.domain}}); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	adapter := ffmpeg.New(ffmpeg.Options{})
+	client, err := ytdlu.New(
+		ytdlu.WithRegistry(registry),
+		ytdlu.WithMuxer(adapter),
+		ytdlu.WithAudioFormat("mp3"),
+		ytdlu.WithEmbedMetadata(true),
+		ytdlu.WithEmbedChapters(true),
+	)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer client.Close()
+
+	outputDirectory := filepath.Join(temporaryDirectory, "downloads")
+	result, err := client.Download(context.Background(), "https://example.test/watch/1", outputDirectory)
+	if err != nil {
+		t.Fatalf("Download mp3 failed: %v", err)
+	}
+	if !strings.HasSuffix(result.PrimaryPath, ".mp3") {
+		t.Fatalf("expected .mp3 output path, got %q", result.PrimaryPath)
+	}
+	if result.BytesWritten <= 0 {
+		t.Fatalf("expected non-zero BytesWritten, got %d", result.BytesWritten)
+	}
+	entries, err := os.ReadDir(outputDirectory)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected intermediate file removed, found %d entries", len(entries))
+	}
+
+	probed, err := adapter.Probe(context.Background(), result.PrimaryPath)
+	if err != nil {
+		t.Fatalf("Probe mp3 failed: %v", err)
+	}
+	if !probed.HasAudio() || probed.HasVideo() {
+		t.Fatalf("expected audio-only mp3, got streams=%+v", probed.Streams)
+	}
+	if probed.Streams[0].CodecName != "mp3" {
+		t.Fatalf("expected audio codec mp3, got %q", probed.Streams[0].CodecName)
+	}
+	if probed.Format.Tags["title"] != "Test Video" {
+		t.Fatalf("expected embedded title %q, got %q", "Test Video", probed.Format.Tags["title"])
+	}
+}
+
+func TestClientHeadersRetriesResumeAndValidation(t *testing.T) {
+	invalidOptions := []ytdlu.Option{
+		ytdlu.WithAudioFormat("avi"),
+		ytdlu.WithRetries(-1),
+		ytdlu.WithRateLimit(-5),
+		ytdlu.WithHeaders([]media.Header{{Name: "", Value: "x"}}),
+	}
+	for index, option := range invalidOptions {
+		if _, err := ytdlu.New(option); !errors.Is(err, media.ErrInvalidInput) {
+			t.Fatalf("option %d: expected ErrInvalidInput, got %v", index, err)
+		}
+	}
+
+	var receivedHeader string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		receivedHeader = request.Header.Get("X-Custom-Test")
+		writer.Header().Set("Content-Type", "video/mp4")
+		_, _ = writer.Write([]byte("FRESH_DATA"))
+	}))
+	defer server.Close()
+
+	stub := &stubExtractor{
+		name:     "stub",
+		domain:   "example.test",
+		mediaURL: server.URL + "/video.mp4",
+	}
+	registry := extractor.NewRegistry()
+	if err := registry.Register(func() extractor.Extractor { return stub }, extractor.SiteInfo{Name: stub.name, Domains: []string{stub.domain}}); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	var eventCount int
+	var eventMutex sync.Mutex
+	client, err := ytdlu.New(
+		ytdlu.WithRegistry(registry),
+		ytdlu.WithFormatSelector("best"),
+		ytdlu.WithHeaders([]media.Header{{Name: "X-Custom-Test", Value: "expected-value"}}),
+		ytdlu.WithRetries(1),
+		ytdlu.WithResume(false),
+		ytdlu.WithRateLimit(1<<20),
+		ytdlu.WithVerbose(true),
+		ytdlu.WithEvents(func(media.Event) {
+			eventMutex.Lock()
+			eventCount++
+			eventMutex.Unlock()
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer client.Close()
+
+	outputDirectory := t.TempDir()
+	destination := filepath.Join(outputDirectory, "Test Video [sample-1].mp4")
+	// Seed a stale .part file to confirm WithResume(false) discards it.
+	if err := os.WriteFile(destination+".part", []byte("STALE"), 0o644); err != nil {
+		t.Fatalf("seed part file: %v", err)
+	}
+	if err := os.WriteFile(destination+".part.state", []byte(`{"schema_version":1,"format_id":"best-mp4","total_bytes":10,"completed_bytes":5}`), 0o644); err != nil {
+		t.Fatalf("seed part state: %v", err)
+	}
+
+	result, err := client.Download(context.Background(), "https://example.test/watch/1", outputDirectory)
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	if receivedHeader != "expected-value" {
+		t.Fatalf("expected X-Custom-Test=expected-value, got %q", receivedHeader)
+	}
+	if result.Resumed {
+		t.Fatal("expected Resumed=false when WithResume(false)")
+	}
+	content, err := os.ReadFile(result.PrimaryPath)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if string(content) != "FRESH_DATA" {
+		t.Fatalf("expected FRESH_DATA, got %q", string(content))
+	}
+	eventMutex.Lock()
+	defer eventMutex.Unlock()
+	if eventCount == 0 {
+		t.Fatal("expected verbose observer to receive events")
 	}
 }

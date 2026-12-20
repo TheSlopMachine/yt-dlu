@@ -453,3 +453,134 @@ func TestProxyPoolFlagsAndValidation(t *testing.T) {
 		t.Fatalf("adapter.Close failed: %v", err)
 	}
 }
+
+func TestHeaderAndRateLimitParsing(t *testing.T) {
+	headers, err := parseHeaders([]string{"Referer: https://example.com/", "X-Custom: abc:def"})
+	if err != nil {
+		t.Fatalf("parseHeaders valid failed: %v", err)
+	}
+	if len(headers) != 2 || headers[1].Name != "X-Custom" || headers[1].Value != "abc:def" {
+		t.Fatalf("unexpected headers: %+v", headers)
+	}
+	for _, invalid := range []string{"missing-colon", ": empty-name", "Name: bad\r\nInject: 1"} {
+		if _, parseErr := parseHeaders([]string{invalid}); parseErr == nil {
+			t.Fatalf("expected error for invalid header %q", invalid)
+		}
+	}
+
+	rateCases := []struct {
+		raw  string
+		want int64
+	}{
+		{"5M", 5 << 20},
+		{"500K", 500 << 10},
+		{"2MiB", 2 << 20},
+		{"1024", 1024},
+		{"1.5MB", 1_500_000},
+	}
+	for _, testCase := range rateCases {
+		got, parseErr := parseRateLimit(testCase.raw)
+		if parseErr != nil || got != testCase.want {
+			t.Fatalf("parseRateLimit(%q) = (%d, %v), want (%d, nil)", testCase.raw, got, parseErr, testCase.want)
+		}
+	}
+	for _, invalid := range []string{"0", "-5M", "abc", "M"} {
+		if _, parseErr := parseRateLimit(invalid); parseErr == nil {
+			t.Fatalf("expected error for invalid rate limit %q", invalid)
+		}
+	}
+}
+
+func TestItemSelectionAndCollectionFiltering(t *testing.T) {
+	selection, err := parseItemSelection("1-2,4,6-")
+	if err != nil {
+		t.Fatalf("parseItemSelection failed: %v", err)
+	}
+	items := []*media.Media{
+		{ID: "1"}, {ID: "2"}, {ID: "3"}, {ID: "4"}, {ID: "5"}, {ID: "6"}, {ID: "7"},
+	}
+	filtered := selectCollectionItems(items, selection, 0, false)
+	var ids []string
+	for _, item := range filtered {
+		ids = append(ids, item.ID)
+	}
+	if strings.Join(ids, ",") != "1,2,4,6,7" {
+		t.Fatalf("filtered ids = %v, want 1,2,4,6,7", ids)
+	}
+
+	limited := selectCollectionItems(items, itemSelection{}, 2, true)
+	if len(limited) != 2 || limited[0].ID != "7" || limited[1].ID != "6" {
+		t.Fatalf("reverse+limit got %+v, want [7 6]", limited)
+	}
+
+	for _, invalid := range []string{"0", "5-2", "abc", ","} {
+		if _, parseErr := parseItemSelection(invalid); parseErr == nil {
+			t.Fatalf("expected error for invalid --items %q", invalid)
+		}
+	}
+}
+
+func TestAudioFormatFlagsDoctorAndLanguage(t *testing.T) {
+	lifecycletest.NewSandbox(t, "yt-dlu")
+	program := NewProgram(*newTestProgram(nil, nil))
+
+	// Invalid audio format fails closed with exit code 2.
+	badAudio := lifecycletest.Run(t, program, "get", "--audio-format", "avi", "https://example.com/clip.mp4")
+	if badAudio.Code != ExitUsage {
+		t.Fatalf("invalid audio-format exit=%d, want %d (stderr=%s)", badAudio.Code, ExitUsage, badAudio.Errors)
+	}
+
+	// Conflicting --yes-playlist and --no-playlist fails closed with exit code 2.
+	badPlaylist := lifecycletest.Run(t, program, "info", "--yes-playlist", "--no-playlist", "https://example.com/clip.mp4")
+	if badPlaylist.Code != ExitUsage {
+		t.Fatalf("playlist conflict exit=%d, want %d (stderr=%s)", badPlaylist.Code, ExitUsage, badPlaylist.Errors)
+	}
+
+	// Negative --retries fails closed with exit code 2.
+	badRetries := lifecycletest.Run(t, program, "info", "--retries", "-2", "https://example.com/clip.mp4")
+	if badRetries.Code != ExitUsage {
+		t.Fatalf("negative retries exit=%d, want %d (stderr=%s)", badRetries.Code, ExitUsage, badRetries.Errors)
+	}
+
+	// Doctor checks archive file and disk space when archive is configured.
+	archivePath := filepath.Join(t.TempDir(), "archive.txt")
+	if err := os.WriteFile(archivePath, []byte("generic abc 2026-12-20T00:00:00Z\n"), 0o600); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+	t.Setenv("YT_DLU_ARCHIVE_FILE", archivePath)
+	t.Setenv("YT_DLU_LANGUAGE", "ru")
+
+	doctorResult := lifecycletest.Run(t, program, "doctor", "--json")
+	if doctorResult.Code != 0 {
+		t.Fatalf("doctor exit=%d stderr=%s", doctorResult.Code, doctorResult.Errors)
+	}
+	var checks []doctorCheck
+	if err := json.Unmarshal([]byte(doctorResult.Output), &checks); err != nil {
+		t.Fatalf("doctor json invalid: %v", err)
+	}
+	foundArchive := false
+	foundFree := false
+	for _, check := range checks {
+		if check.Name == "archive" && check.Status == "ok" {
+			foundArchive = true
+		}
+		if check.Name == "directories" && strings.Contains(check.Detail, "free") {
+			foundFree = true
+		}
+	}
+	if !foundArchive {
+		t.Fatalf("expected ok archive check in doctor output: %+v", checks)
+	}
+	if !foundFree {
+		t.Fatalf("expected free disk space detail in directories check: %+v", checks)
+	}
+
+	// Configured Language key applies cleanly during buildClient.
+	infoResult := lifecycletest.Run(t, program, "info", "--extract-audio", "--metadata", "--chapters", "https://example.com/not-supported")
+	if infoResult.Code == ExitUsage {
+		t.Fatalf("expected valid flags to parse past usage validation, got exit=%d stderr=%s", infoResult.Code, infoResult.Errors)
+	}
+	if text.Current() != text.Russian {
+		t.Fatalf("expected language override to switch text.Current() to ru, got %s", text.Current())
+	}
+}

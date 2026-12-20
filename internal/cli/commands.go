@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/TheSlopMachine/lifecycle/directories"
 	"github.com/TheSlopMachine/lifecycle/text"
 	ytdlu "github.com/TheSlopMachine/yt-dlu"
+	"github.com/TheSlopMachine/yt-dlu/cache"
 	"github.com/TheSlopMachine/yt-dlu/media"
 	"github.com/TheSlopMachine/yt-dlu/pipeline/archive"
 	"github.com/TheSlopMachine/yt-dlu/pipeline/ffmpeg"
@@ -29,6 +31,10 @@ import (
 type sharedFlags struct {
 	format          string
 	audioOnly       bool
+	extractAudio    bool
+	audioFormat     string
+	embedMetadata   bool
+	embedChapters   bool
 	output          string
 	directory       string
 	container       string
@@ -71,6 +77,8 @@ func (flags *sharedFlags) bindSelectionFlags(command *cobra.Command) {
 	set := command.Flags()
 	set.StringVarP(&flags.format, "format", "f", "", text.T("ytdlu.flag.format"))
 	set.BoolVarP(&flags.audioOnly, "audio-only", "a", false, text.T("ytdlu.flag.audio_only"))
+	set.BoolVar(&flags.extractAudio, "extract-audio", false, text.T("ytdlu.flag.extract_audio"))
+	set.StringVar(&flags.audioFormat, "audio-format", "", text.T("ytdlu.flag.audio_format"))
 	set.StringVar(&flags.container, "container", "", text.T("ytdlu.flag.container"))
 	set.StringVar(&flags.subtitles, "subtitles", "", text.T("ytdlu.flag.subtitles"))
 	set.StringVar(&flags.subtitleFormat, "subtitle-format", "vtt", text.T("ytdlu.flag.subtitle_format"))
@@ -83,6 +91,8 @@ func (flags *sharedFlags) bindOutputFlags(command *cobra.Command) {
 	set.StringVar(&flags.archivePath, "archive", "", text.T("ytdlu.flag.archive"))
 	set.BoolVar(&flags.writeInfoJSON, "write-info-json", false, text.T("ytdlu.flag.write_info_json"))
 	set.BoolVar(&flags.writeChapters, "write-chapters", false, text.T("ytdlu.flag.write_chapters"))
+	set.BoolVar(&flags.embedMetadata, "metadata", false, text.T("ytdlu.flag.metadata"))
+	set.BoolVar(&flags.embedChapters, "chapters", false, text.T("ytdlu.flag.chapters"))
 	set.BoolVar(&flags.overwrite, "overwrite", false, text.T("ytdlu.flag.overwrite"))
 	set.BoolVar(&flags.resume, "continue", true, text.T("ytdlu.flag.continue"))
 	set.BoolVar(&flags.noResume, "no-continue", false, text.T("ytdlu.flag.no_continue"))
@@ -126,7 +136,7 @@ func (flags *sharedFlags) bindFormatFlags(command *cobra.Command) {
 }
 
 func (flags *sharedFlags) effectiveSelector(defaultSelector string) string {
-	if flags.audioOnly {
+	if flags.audioOnly || flags.extractAudio || flags.audioFormat != "" {
 		if flags.format != "" {
 			return flags.format
 		}
@@ -277,6 +287,19 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 	settings := runtime.settings
 	var options []ytdlu.Option
 	var closers []func()
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			for _, closeFunc := range closers {
+				closeFunc()
+			}
+		}
+	}()
+
+	// Apply configured language override before formatting any messages.
+	if language := strings.TrimSpace(settings.Language.From(values)); language != "" {
+		text.Use(text.Language(language))
+	}
 
 	selector := flags.effectiveSelector(settings.DefaultFormat.From(values))
 	options = append(options, ytdlu.WithFormatSelector(selector))
@@ -300,6 +323,52 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 	}
 	if timeout > 0 {
 		options = append(options, ytdlu.WithRequestTimeout(timeout), ytdlu.WithTimeout(timeout))
+	}
+
+	retries := settings.Retries.From(values)
+	if flags.retries < -1 {
+		return nil, nil, media.New(media.ErrInvalidInput, "cli", "", "--retries must not be negative")
+	}
+	if flags.retries >= 0 {
+		retries = flags.retries
+	}
+	options = append(options, ytdlu.WithRetries(retries))
+
+	resume := flags.resume && !flags.noResume
+	options = append(options, ytdlu.WithResume(resume))
+
+	rateLimitText := settings.RateLimit.From(values)
+	if flags.rateLimit != "" {
+		rateLimitText = flags.rateLimit
+	}
+	if rateLimitText != "" {
+		bytesPerSecond, err := parseRateLimit(rateLimitText)
+		if err != nil {
+			return nil, nil, err
+		}
+		options = append(options, ytdlu.WithRateLimit(bytesPerSecond))
+	}
+
+	if len(flags.headers) > 0 {
+		headers, err := parseHeaders(flags.headers)
+		if err != nil {
+			return nil, nil, err
+		}
+		options = append(options, ytdlu.WithHeaders(headers))
+	}
+
+	if cacheTTL := settings.CacheTTL.From(values); cacheTTL > 0 {
+		options = append(options, ytdlu.WithCache(cache.NewMemoryStore(cache.Options{
+			DefaultTTL: cacheTTL,
+		})))
+	}
+
+	verbose := flags.verbose || strings.EqualFold(settings.LogLevel.From(values), "debug")
+	if verbose && !flags.quiet {
+		options = append(options, ytdlu.WithVerbose(true))
+		if cacheDir := settings.CacheDir.From(values); cacheDir != "" {
+			fmt.Fprintf(current.Errors, "yt-dlu: cache_dir=%s cache_ttl=%s\n", cacheDir, settings.CacheTTL.From(values))
+		}
 	}
 
 	userAgent := settings.UserAgent.From(values)
@@ -326,6 +395,11 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 	if proxyURL != "" && proxyPoolFile != "" && flags.proxy == "" && flags.proxyPool == "" {
 		err := media.New(media.ErrInvalidInput, "cli", "", "cannot configure both YT_DLU_PROXY_URL and YT_DLU_PROXY_POOL_FILE")
 		err.Hint = "Unset one of the proxy settings"
+		return nil, nil, err
+	}
+	if settings.ProxyPoolEnabled.From(values) && proxyPoolFile == "" && proxyURL == "" {
+		err := media.New(media.ErrInvalidInput, "cli", "", "YT_DLU_PROXY_POOL_ENABLED is true but no proxy pool file is configured")
+		err.Hint = "Set YT_DLU_PROXY_POOL_FILE or pass --proxy-pool <file>"
 		return nil, nil, err
 	}
 	if flags.proxyPool != "" {
@@ -359,9 +433,6 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 	if cookiesPath != "" {
 		jar, err := loadCookieFile(cookiesPath)
 		if err != nil {
-			for _, closeFunc := range closers {
-				closeFunc()
-			}
 			return nil, nil, err
 		}
 		options = append(options, ytdlu.WithCookieJar(jar))
@@ -370,12 +441,24 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 	if flags.container != "" {
 		container, err := parseAllowedContainer(flags.container)
 		if err != nil {
-			for _, closeFunc := range closers {
-				closeFunc()
-			}
 			return nil, nil, err
 		}
 		options = append(options, ytdlu.WithContainer(container))
+	}
+
+	if flags.audioFormat != "" {
+		audioFormat, err := parseAllowedAudioFormat(flags.audioFormat)
+		if err != nil {
+			return nil, nil, err
+		}
+		options = append(options, ytdlu.WithAudioFormat(audioFormat))
+	}
+
+	if flags.embedMetadata {
+		options = append(options, ytdlu.WithEmbedMetadata(true))
+	}
+	if flags.embedChapters {
+		options = append(options, ytdlu.WithEmbedChapters(true))
 	}
 
 	archivePath := settings.ArchiveFile.From(values)
@@ -388,9 +471,6 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 		}
 		store, err := archive.Open(archivePath)
 		if err != nil {
-			for _, closeFunc := range closers {
-				closeFunc()
-			}
 			return nil, nil, err
 		}
 		closers = append(closers, func() { _ = store.Close() })
@@ -415,9 +495,6 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 	if flags.subtitles != "" {
 		languages, subtitleFormat, err := parseSubtitleOptions(flags.subtitles, flags.subtitleFormat)
 		if err != nil {
-			for _, closeFunc := range closers {
-				closeFunc()
-			}
 			return nil, nil, err
 		}
 		options = append(options, ytdlu.WithSubtitles(languages, subtitleFormat))
@@ -429,11 +506,9 @@ func (runtime *commandRuntime) buildClient(current *lifecycle.Context, flags *sh
 
 	client, err := runtime.clientFactory(options...)
 	if err != nil {
-		for _, closeFunc := range closers {
-			closeFunc()
-		}
 		return nil, nil, err
 	}
+	succeeded = true
 	cleanup := func() {
 		_ = client.Close()
 		for _, closeFunc := range closers {
@@ -496,8 +571,30 @@ func (runtime *commandRuntime) runGet(ctx context.Context, current *lifecycle.Co
 		downloadOptions = append(downloadOptions, ytdlu.WithDownloadTemplate(flags.output))
 	}
 
+	selection, err := parseItemSelection(flags.items)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	if flags.limit < 0 {
+		err = media.New(media.ErrInvalidInput, "cli", "", "--limit must not be negative")
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitUsage)
+	}
+	if flags.yesPlaylist && flags.noPlaylist {
+		err = media.New(media.ErrInvalidInput, "cli", "", "cannot combine --yes-playlist and --no-playlist")
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitUsage)
+	}
+
+	expandedURLs, expandErr := expandGetTargets(runCtx, client, urls, flags, selection)
+	if expandErr != nil {
+		writeStructuredError(current.Errors, expandErr, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(expandErr))
+	}
+
 	exitCode := ExitSuccess
-	for _, rawURL := range urls {
+	for _, rawURL := range expandedURLs {
 		if flags.dryRun {
 			item, resolveErr := client.Resolve(runCtx, rawURL)
 			if resolveErr != nil {
@@ -631,9 +728,71 @@ func (runtime *commandRuntime) runInfo(ctx context.Context, current *lifecycle.C
 	}
 	defer cleanup()
 
+	selection, err := parseItemSelection(flags.items)
+	if err != nil {
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitCodeFor(err))
+	}
+	if flags.limit < 0 {
+		err = media.New(media.ErrInvalidInput, "cli", "", "--limit must not be negative")
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitUsage)
+	}
+	if flags.yesPlaylist && flags.noPlaylist {
+		err = media.New(media.ErrInvalidInput, "cli", "", "cannot combine --yes-playlist and --no-playlist")
+		writeStructuredError(current.Errors, err, flags.jsonOutput || flags.jsonlOutput)
+		return silentExitError(ExitUsage)
+	}
+
 	var collected []*media.Media
+	singleInput := len(urls) == 1
 	exitCode := ExitSuccess
 	for _, rawURL := range urls {
+		items, isCollection, listErr := maybeListCollection(runCtx, client, rawURL, flags, selection)
+		if listErr != nil {
+			writeStructuredError(current.Errors, listErr, flags.jsonOutput || flags.jsonlOutput)
+			exitCode = MergeBatchExitCode(exitCode, ExitCodeFor(listErr))
+			if flags.failFast {
+				break
+			}
+			continue
+		}
+		if isCollection {
+			singleInput = false
+			for _, entry := range items {
+				item := entry
+				if !flags.flat {
+					targetURL := entry.WebURL
+					if targetURL == "" {
+						targetURL = entry.OriginalURL
+					}
+					resolved, resolveErr := client.Resolve(runCtx, targetURL)
+					if resolveErr != nil {
+						writeStructuredError(current.Errors, resolveErr, flags.jsonOutput || flags.jsonlOutput)
+						exitCode = MergeBatchExitCode(exitCode, ExitCodeFor(resolveErr))
+						if flags.failFast {
+							break
+						}
+						continue
+					}
+					item = resolved
+				}
+				if flags.jsonlOutput {
+					if writeErr := writeJSONLine(current.Output, item); IsBrokenPipeError(writeErr) {
+						return nil
+					}
+				} else if flags.jsonOutput {
+					collected = append(collected, item)
+				} else {
+					writeMediaSummary(current.Output, item)
+				}
+			}
+			if flags.failFast && exitCode != ExitSuccess {
+				break
+			}
+			continue
+		}
+
 		item, resolveErr := client.Resolve(runCtx, rawURL)
 		if resolveErr != nil {
 			writeStructuredError(current.Errors, resolveErr, flags.jsonOutput || flags.jsonlOutput)
@@ -655,7 +814,7 @@ func (runtime *commandRuntime) runInfo(ctx context.Context, current *lifecycle.C
 	}
 	if flags.jsonOutput && len(collected) > 0 {
 		var payload any = collected
-		if len(urls) == 1 && len(collected) == 1 {
+		if singleInput && len(collected) == 1 {
 			payload = collected[0]
 		}
 		if writeErr := writeJSON(current.Output, payload); IsBrokenPipeError(writeErr) {
@@ -921,4 +1080,50 @@ func parseSubtitleOptions(rawLanguages, rawFormat string) ([]string, string, err
 		return nil, "", err
 	}
 	return languages, formatName, nil
+}
+
+func expandGetTargets(ctx context.Context, client *ytdlu.Client, urls []string, flags *sharedFlags, selection itemSelection) ([]string, error) {
+	var targets []string
+	for _, rawURL := range urls {
+		items, isCollection, err := maybeListCollection(ctx, client, rawURL, flags, selection)
+		if err != nil {
+			return nil, err
+		}
+		if !isCollection {
+			targets = append(targets, rawURL)
+			continue
+		}
+		for _, item := range items {
+			entryURL := item.WebURL
+			if entryURL == "" {
+				entryURL = item.OriginalURL
+			}
+			if entryURL != "" {
+				targets = append(targets, entryURL)
+			}
+		}
+	}
+	return targets, nil
+}
+
+func maybeListCollection(ctx context.Context, client *ytdlu.Client, rawURL string, flags *sharedFlags, selection itemSelection) ([]*media.Media, bool, error) {
+	shouldList := flags.yesPlaylist || (!flags.noPlaylist && looksLikeCollectionURL(rawURL))
+	if !shouldList {
+		return nil, false, nil
+	}
+	collection, err := client.List(ctx, rawURL)
+	if err != nil {
+		if errors.Is(err, media.ErrUnsupported) && !flags.yesPlaylist {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var allItems []*media.Media
+	for item, itemErr := range collection.Items(ctx) {
+		if itemErr != nil {
+			return nil, false, itemErr
+		}
+		allItems = append(allItems, item)
+	}
+	return selectCollectionItems(allItems, selection, flags.limit, flags.reverse), true, nil
 }

@@ -44,6 +44,10 @@ var messagesEnglish = map[string]string{
 
 	"ytdlu.flag.format":            "format selector expression",
 	"ytdlu.flag.audio_only":        "select the best audio stream only",
+	"ytdlu.flag.extract_audio":     "extract audio track (implies --audio-only)",
+	"ytdlu.flag.audio_format":      "transcode extracted audio (mp3, m4a, opus, flac, wav, ogg)",
+	"ytdlu.flag.metadata":          "embed container metadata tags when supported",
+	"ytdlu.flag.chapters":          "embed chapter markers when supported",
 	"ytdlu.flag.output":            "output file path or template ('-' writes to stdout)",
 	"ytdlu.flag.directory":         "base directory for output files",
 	"ytdlu.flag.container":         "preferred container (mkv, mpegts, ts, fmp4, webm, mp4)",

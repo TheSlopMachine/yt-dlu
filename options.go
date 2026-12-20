@@ -40,8 +40,17 @@ type clientSettings struct {
 	targetContainer      media.Container
 	subtitleLanguages    []string
 	subtitleFormat       string
+	audioFormat          string
+	embedMetadata        bool
+	embedChapters        bool
 	writeMetadataSidecar bool
 	writeChaptersSidecar bool
+	headers              []media.Header
+	maxRetries           int
+	hasMaxRetries        bool
+	resume               bool
+	rateLimitBytesPerSec int64
+	verbose              bool
 	formatSelector       string
 	compiledFormat       *format.Selector
 	outputTemplate       string
@@ -65,6 +74,7 @@ func defaultClientSettings() clientSettings {
 		outputTemplate:  defaultOutputTemplate,
 		templateOptions: template.DefaultOptions(),
 		maxEmbedDepth:   defaultMaxEmbedDepth,
+		resume:          true,
 	}
 }
 
@@ -344,6 +354,104 @@ func WithTokenProvider(provider challenge.TokenProvider) Option {
 			return media.New(media.ErrInvalidInput, "ytdlu", "", "token provider must not be nil")
 		}
 		settings.tokenProvider = provider
+		return nil
+	}
+}
+
+// WithHeaders appends custom HTTP headers to requests issued by the client.
+func WithHeaders(headers []media.Header) Option {
+	return func(settings *clientSettings) error {
+		for _, header := range headers {
+			if strings.TrimSpace(header.Name) == "" {
+				return media.New(media.ErrInvalidInput, "ytdlu", "", "header name must not be empty")
+			}
+		}
+		settings.headers = append(settings.headers, media.CloneHeaders(headers)...)
+		return nil
+	}
+}
+
+// WithRetries sets the maximum retry count for transient transport and transfer failures.
+func WithRetries(maxRetries int) Option {
+	return func(settings *clientSettings) error {
+		if maxRetries < 0 {
+			return media.New(media.ErrInvalidInput, "ytdlu", "", "retries must not be negative")
+		}
+		settings.maxRetries = maxRetries
+		settings.hasMaxRetries = true
+		return nil
+	}
+}
+
+// WithResume controls whether file downloads resume from existing .part files.
+func WithResume(enabled bool) Option {
+	return func(settings *clientSettings) error {
+		settings.resume = enabled
+		return nil
+	}
+}
+
+// WithRateLimit caps transfer throughput in bytes per second (0 disables pacing).
+func WithRateLimit(bytesPerSecond int64) Option {
+	return func(settings *clientSettings) error {
+		if bytesPerSecond < 0 {
+			return media.New(media.ErrInvalidInput, "ytdlu", "", "rate limit must not be negative")
+		}
+		settings.rateLimitBytesPerSec = bytesPerSecond
+		return nil
+	}
+}
+
+var allowedAudioFormats = map[string]struct{}{
+	"mp3":  {},
+	"m4a":  {},
+	"opus": {},
+	"flac": {},
+	"wav":  {},
+	"ogg":  {},
+}
+
+// WithAudioFormat transcodes downloaded output to targetFormat using ffmpeg
+// ("mp3", "m4a", "opus", "flac", "wav", or "ogg") and replaces the intermediate file.
+func WithAudioFormat(targetFormat string) Option {
+	return func(settings *clientSettings) error {
+		normalized := strings.ToLower(strings.TrimSpace(targetFormat))
+		if normalized == "" {
+			settings.audioFormat = ""
+			return nil
+		}
+		if _, ok := allowedAudioFormats[normalized]; !ok {
+			return &media.Error{
+				Kind:    media.ErrInvalidInput,
+				Message: "unsupported audio format: " + targetFormat,
+				Hint:    "choose one of mp3, m4a, opus, flac, wav, or ogg",
+			}
+		}
+		settings.audioFormat = normalized
+		return nil
+	}
+}
+
+// WithEmbedMetadata embeds media metadata tags into the final output via ffmpeg.
+func WithEmbedMetadata(enabled bool) Option {
+	return func(settings *clientSettings) error {
+		settings.embedMetadata = enabled
+		return nil
+	}
+}
+
+// WithEmbedChapters embeds chapter markers into the final output via ffmpeg.
+func WithEmbedChapters(enabled bool) Option {
+	return func(settings *clientSettings) error {
+		settings.embedChapters = enabled
+		return nil
+	}
+}
+
+// WithVerbose emits redacted transport diagnostics through the event observer.
+func WithVerbose(enabled bool) Option {
+	return func(settings *clientSettings) error {
+		settings.verbose = enabled
 		return nil
 	}
 }

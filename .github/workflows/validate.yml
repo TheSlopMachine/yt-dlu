@@ -88,3 +88,26 @@ jobs:
 
       - name: Report milestone
         run: 'echo "race: make go-test-race passed" >> "$GITHUB_STEP_SUMMARY"'
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+
+      - name: Report milestone
+        run: 'echo "security: go mod verify and govulncheck passed" >> "$GITHUB_STEP_SUMMARY"'

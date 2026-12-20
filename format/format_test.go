@@ -138,3 +138,33 @@ func TestSelectErrorsAndDRMFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrDRMProtected on DRM-only media, got %v", err)
 	}
 }
+
+func TestMergeCollapsesDuplicateCombinedFormat(t *testing.T) {
+	combinedOnly := &media.Media{
+		ID:        "single1",
+		Extractor: "example",
+		Formats: []media.Format{
+			{
+				ID:         "18",
+				Container:  media.ContainerMP4,
+				Protocol:   media.ProtocolHTTPS,
+				VideoCodec: media.Codec{Family: media.CodecH264},
+				AudioCodec: media.Codec{Family: media.CodecAAC},
+				Height:     720,
+			},
+		},
+	}
+	plan, err := format.Select(combinedOnly, "bestvideo+bestaudio/best")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(plan.Tracks) != 1 {
+		t.Fatalf("expected duplicate combined format collapsed to 1 track, got %d (%+v)", len(plan.Tracks), plan.Tracks)
+	}
+	if plan.Tracks[0].Format.ID != "18" || plan.Tracks[0].Role != media.TrackCombined {
+		t.Fatalf("expected single combined track 18, got %+v", plan.Tracks[0])
+	}
+	if plan.MuxStrategy != media.MuxNone || plan.RequiresExternalTool {
+		t.Fatalf("expected MuxNone without external tool, got %+v", plan)
+	}
+}

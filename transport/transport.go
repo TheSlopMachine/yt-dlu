@@ -116,6 +116,7 @@ type Options struct {
 	MaxResponseBodyBytes  int64
 	Logger                Logger
 	InsecureSkipTLSVerify bool
+	UseEnvironmentProxy   bool
 	ExtraMiddleware       []Middleware
 	Now                   func() time.Time
 }
@@ -144,10 +145,19 @@ func requestProfileFromContext(ctx context.Context) (ClientProfile, bool) {
 	return profile, ok
 }
 
+// WithEnvironmentProxy opts a Transport into honoring HTTP_PROXY/HTTPS_PROXY/NO_PROXY.
+// By default, library Transports keep Proxy nil to avoid implicit environment leakage.
+func WithEnvironmentProxy(enabled bool) func(*Options) {
+	return func(options *Options) {
+		options.UseEnvironmentProxy = enabled
+	}
+}
+
 // DefaultHTTPTransport returns a pure-Go *http.Transport with safe streaming defaults.
+// Proxy is nil so library callers never inherit environment proxy variables implicitly.
 func DefaultHTTPTransport(insecureSkipTLSVerify bool) *http.Transport {
 	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout:   defaultDialTimeout,
 			KeepAlive: 30 * time.Second,
@@ -180,6 +190,9 @@ func New(options Options) (Transport, error) {
 	baseTransport := options.Base
 	if baseTransport == nil {
 		baseTransport = DefaultHTTPTransport(options.InsecureSkipTLSVerify)
+		if options.UseEnvironmentProxy {
+			baseTransport.Proxy = http.ProxyFromEnvironment
+		}
 	}
 
 	var roundTripper http.RoundTripper = baseTransport

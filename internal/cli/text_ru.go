@@ -35,6 +35,10 @@ var messagesRussian = map[string]string{
 
 	"ytdlu.flag.format":            "выражение выбора формата",
 	"ytdlu.flag.audio_only":        "выбрать только лучшую аудиодорожку",
+	"ytdlu.flag.extract_audio":     "извлечь аудиодорожку (подразумевает --audio-only)",
+	"ytdlu.flag.audio_format":      "перекодировать аудио (mp3, m4a, opus, flac, wav, ogg)",
+	"ytdlu.flag.metadata":          "встроить теги метаданных в контейнер, если поддерживается",
+	"ytdlu.flag.chapters":          "встроить метки глав в контейнер, если поддерживается",
 	"ytdlu.flag.output":            "путь или шаблон выходного файла ('-' для stdout)",
 	"ytdlu.flag.directory":         "базовый каталог для выходных файлов",
 	"ytdlu.flag.container":         "предпочитаемый контейнер (mkv, mpegts, ts, fmp4, webm, mp4)",

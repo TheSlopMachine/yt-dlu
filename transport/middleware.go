@@ -728,11 +728,13 @@ type RateLimitPolicy struct {
 }
 
 type tokenBucket struct {
-	tokens     float64
-	lastRefill time.Time
+	tokens       float64
+	lastRefill   time.Time
+	blockedUntil time.Time
 }
 
-// WithRateLimiter enforces per-host request pacing and respects context cancellation.
+// WithRateLimiter enforces per-host request pacing, honors Retry-After backoffs,
+// and respects context cancellation.
 func WithRateLimiter(policy RateLimitPolicy, nowFunction func() time.Time) Middleware {
 	rate := policy.RequestsPerSecond
 	burst := policy.Burst
@@ -760,6 +762,14 @@ func WithRateLimiter(policy RateLimitPolicy, nowFunction func() time.Time) Middl
 					bucket = &tokenBucket{tokens: float64(burst), lastRefill: now}
 					buckets[host] = bucket
 				}
+				if !bucket.blockedUntil.IsZero() && now.Before(bucket.blockedUntil) {
+					waitDuration := bucket.blockedUntil.Sub(now)
+					mutex.Unlock()
+					if err := sleepWithContext(request.Context(), waitDuration); err != nil {
+						return nil, media.Wrap(media.ErrCanceled, "transport", request.URL.String(), "rate limit retry-after wait canceled", err)
+					}
+					continue
+				}
 				elapsed := now.Sub(bucket.lastRefill).Seconds()
 				if elapsed > 0 {
 					bucket.tokens = math.Min(float64(burst), bucket.tokens+elapsed*rate)
@@ -781,7 +791,22 @@ func WithRateLimiter(policy RateLimitPolicy, nowFunction func() time.Time) Middl
 					return nil, media.Wrap(media.ErrCanceled, "transport", request.URL.String(), "rate limit wait canceled", err)
 				}
 			}
-			return next.Do(request)
+
+			response, err := next.Do(request)
+			if err == nil && response != nil {
+				if retryAfter, ok := parseRetryAfter(response.Header.Get("Retry-After"), nowFunction()); ok && retryAfter > 0 {
+					mutex.Lock()
+					if bucket := buckets[host]; bucket != nil {
+						target := nowFunction().Add(retryAfter)
+						if target.After(bucket.blockedUntil) {
+							bucket.blockedUntil = target
+						}
+						bucket.tokens = 0
+					}
+					mutex.Unlock()
+				}
+			}
+			return response, err
 		})
 	}
 }

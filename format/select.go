@@ -111,12 +111,24 @@ func evaluateNode(node Node, candidates []media.Format, options Options) ([]medi
 
 	case *MergeNode:
 		merged := make([]media.Track, 0, len(typed.Terms))
+		seenIDs := make(map[string]struct{}, len(typed.Terms))
 		for _, term := range typed.Terms {
 			tracks, ok := evaluateNode(term, candidates, options)
 			if !ok {
 				return nil, false
 			}
-			merged = append(merged, tracks...)
+			for _, track := range tracks {
+				if track.Format.ID != "" {
+					if _, duplicate := seenIDs[track.Format.ID]; duplicate {
+						continue
+					}
+					seenIDs[track.Format.ID] = struct{}{}
+				}
+				merged = append(merged, track)
+			}
+		}
+		if len(merged) == 1 && merged[0].Format.IsCombined() {
+			merged[0].Role = media.TrackCombined
 		}
 		return merged, true
 

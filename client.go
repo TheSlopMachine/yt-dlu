@@ -42,8 +42,17 @@ type Client struct {
 	targetContainer      media.Container
 	subtitleLanguages    []string
 	subtitleFormat       string
+	audioFormat          string
+	embedMetadata        bool
+	embedChapters        bool
 	writeMetadataSidecar bool
 	writeChaptersSidecar bool
+	headers              []media.Header
+	maxRetries           int
+	hasMaxRetries        bool
+	resume               bool
+	rateLimitBytesPerSec int64
+	verbose              bool
 	formatSelector       *format.Selector
 	outputTemplate       *template.Template
 	templateOptions      template.Options
@@ -76,9 +85,31 @@ func New(options ...Option) (*Client, error) {
 			CookieJar: settings.cookieJar,
 			Proxy:     settings.proxyProvider,
 		}
+		var profileHeaders []media.Header
 		if settings.userAgent != "" {
-			transportOptions.Profile = transport.ClientProfile{
-				Headers: []media.Header{{Name: "User-Agent", Value: settings.userAgent}},
+			profileHeaders = append(profileHeaders, media.Header{Name: "User-Agent", Value: settings.userAgent})
+		}
+		if len(settings.headers) > 0 {
+			profileHeaders = append(profileHeaders, media.CloneHeaders(settings.headers)...)
+		}
+		if len(profileHeaders) > 0 {
+			transportOptions.Profile = transport.ClientProfile{Headers: profileHeaders}
+		}
+		if settings.hasMaxRetries {
+			policy := transport.DefaultRetryPolicy()
+			policy.MaxAttempts = settings.maxRetries + 1
+			transportOptions.Retry = &policy
+		}
+		if settings.verbose && settings.observer != nil {
+			observer := settings.observer
+			transportOptions.Logger = func(entry transport.LogEntry) {
+				emitEvent(observer, media.Event{
+					SchemaVersion: media.SchemaVersion,
+					Kind:          media.EventResolveStart,
+					Timestamp:     time.Now().UTC(),
+					URL:           entry.URL,
+					Message:       fmt.Sprintf("%s %s -> %d (%s)", entry.Method, entry.Host, entry.StatusCode, entry.Duration),
+				})
 			}
 		}
 		if settings.requestTimeout > 0 {
@@ -137,8 +168,17 @@ func New(options ...Option) (*Client, error) {
 		targetContainer:      settings.targetContainer,
 		subtitleLanguages:    settings.subtitleLanguages,
 		subtitleFormat:       settings.subtitleFormat,
+		audioFormat:          settings.audioFormat,
+		embedMetadata:        settings.embedMetadata,
+		embedChapters:        settings.embedChapters,
 		writeMetadataSidecar: settings.writeMetadataSidecar,
 		writeChaptersSidecar: settings.writeChaptersSidecar,
+		headers:              media.CloneHeaders(settings.headers),
+		maxRetries:           settings.maxRetries,
+		hasMaxRetries:        settings.hasMaxRetries,
+		resume:               settings.resume,
+		rateLimitBytesPerSec: settings.rateLimitBytesPerSec,
+		verbose:              settings.verbose,
 		formatSelector:       settings.compiledFormat,
 		outputTemplate:       settings.compiledOutput,
 		templateOptions:      settings.templateOptions,
@@ -364,14 +404,16 @@ func (client *Client) Open(ctx context.Context, rawURL string, options ...Stream
 			emitError(settings.observer, rawURL, item.ID, err)
 			return nil, err
 		}
+		trackFormat := client.applyClientHeaders(track.Format)
 		request := downloader.Request{
-			Format:       track.Format,
+			Format:       trackFormat,
 			Plan:         plan,
 			Mode:         downloader.ModeStream,
 			Concurrency:  settings.concurrency,
 			ChunkBytes:   settings.chunkBytes,
 			BufferBytes:  settings.bufferBytes,
 			StallTimeout: settings.stallTimeout,
+			MaxRetries:   client.downloaderMaxRetries(),
 			Refresh:      refresh,
 			OnEvent:      settings.observer,
 		}
@@ -385,8 +427,12 @@ func (client *Client) Open(ctx context.Context, rawURL string, options ...Stream
 	}
 
 	if len(readers) == 1 {
+		body := io.ReadCloser(readers[0])
+		if client.rateLimitBytesPerSec > 0 {
+			body = newRateLimitedReader(ctx, body, client.rateLimitBytesPerSec)
+		}
 		return &Stream{
-			body:    readers[0],
+			body:    body,
 			readers: readers,
 			media:   item,
 			plan:    plan,
@@ -407,6 +453,9 @@ func (client *Client) Open(ctx context.Context, rawURL string, options ...Stream
 		closeReaders(readers)
 		emitError(settings.observer, rawURL, item.ID, err)
 		return nil, normalizeCanceled(err, item.Extractor, rawURL)
+	}
+	if client.rateLimitBytesPerSec > 0 {
+		muxed = newRateLimitedReader(ctx, muxed, client.rateLimitBytesPerSec)
 	}
 	return &Stream{
 		body:    muxed,
@@ -508,6 +557,13 @@ func (client *Client) Download(ctx context.Context, rawURL string, destination s
 		}
 	}
 
+	if client.audioFormat != "" || client.embedMetadata || client.embedChapters {
+		if _, err := client.muxer.ResolveFFmpeg(); err != nil {
+			emitError(settings.observer, rawURL, item.ID, err)
+			return nil, err
+		}
+	}
+
 	startedAt := time.Now()
 	refresh := client.refreshFunc(rawURL, settings.observer)
 
@@ -519,11 +575,18 @@ func (client *Client) Download(ctx context.Context, rawURL string, destination s
 	)
 
 	if len(plan.Tracks) == 1 {
-		selectedFormat := plan.Tracks[0].Format
+		selectedFormat := client.applyClientHeaders(plan.Tracks[0].Format)
 		transfer, err := client.downloaders.Lookup(selectedFormat.Protocol)
 		if err != nil {
 			emitError(settings.observer, rawURL, item.ID, err)
 			return nil, err
+		}
+		if !client.resume {
+			_ = os.Remove(outputPath + ".part")
+			_ = os.Remove(outputPath + ".part.state")
+		}
+		if client.rateLimitBytesPerSec > 0 {
+			transfer = rateLimitedDownloader{inner: transfer, bytesPerSecond: client.rateLimitBytesPerSec}
 		}
 		request := downloader.Request{
 			Format:       selectedFormat,
@@ -533,6 +596,7 @@ func (client *Client) Download(ctx context.Context, rawURL string, destination s
 			ChunkBytes:   settings.chunkBytes,
 			BufferBytes:  settings.bufferBytes,
 			StallTimeout: settings.stallTimeout,
+			MaxRetries:   client.downloaderMaxRetries(),
 			Refresh:      refresh,
 			OnEvent:      settings.observer,
 		}
@@ -577,14 +641,22 @@ func (client *Client) Download(ctx context.Context, rawURL string, destination s
 			}
 			tempPath := fmt.Sprintf("%s.track-%d.%s", outputPath, index, trackExtension)
 			tempPaths = append(tempPaths, tempPath)
+			if !client.resume {
+				_ = os.Remove(tempPath + ".part")
+				_ = os.Remove(tempPath + ".part.state")
+			}
+			if client.rateLimitBytesPerSec > 0 {
+				transfer = rateLimitedDownloader{inner: transfer, bytesPerSecond: client.rateLimitBytesPerSec}
+			}
 			request := downloader.Request{
-				Format:       track.Format,
+				Format:       client.applyClientHeaders(track.Format),
 				Plan:         plan,
 				Mode:         downloader.ModeFile,
 				Concurrency:  settings.concurrency,
 				ChunkBytes:   settings.chunkBytes,
 				BufferBytes:  settings.bufferBytes,
 				StallTimeout: settings.stallTimeout,
+				MaxRetries:   client.downloaderMaxRetries(),
 				Refresh:      refresh,
 				OnEvent:      settings.observer,
 			}
@@ -633,6 +705,45 @@ func (client *Client) Download(ctx context.Context, rawURL string, destination s
 			OutputBase:      outputPath,
 			OnEvent:         settings.observer,
 		}); err != nil {
+			emitError(settings.observer, rawURL, item.ID, err)
+			return nil, normalizeCanceled(err, item.Extractor, rawURL)
+		}
+		if info, statErr := os.Stat(outputPath); statErr == nil {
+			bytesWritten = info.Size()
+		}
+		duration = time.Since(startedAt)
+	}
+
+	if client.audioFormat != "" {
+		audioOutputPath := strings.TrimSuffix(outputPath, filepath.Ext(outputPath)) + "." + client.audioFormat
+		if err := client.muxer.ExtractAudio(ctx, outputPath, audioOutputPath, client.audioFormat); err != nil {
+			emitError(settings.observer, rawURL, item.ID, err)
+			return nil, normalizeCanceled(err, item.Extractor, rawURL)
+		}
+		if audioOutputPath != outputPath {
+			_ = os.Remove(outputPath)
+			outputPath = audioOutputPath
+		}
+		if info, statErr := os.Stat(outputPath); statErr == nil {
+			bytesWritten = info.Size()
+		}
+		duration = time.Since(startedAt)
+	}
+
+	if client.embedMetadata || client.embedChapters {
+		metadataSource := &media.Media{}
+		if client.embedMetadata {
+			metadataSource.Title = item.Title
+			metadataSource.Uploader = item.Uploader
+			metadataSource.WebURL = item.WebURL
+			metadataSource.Description = item.Description
+			metadataSource.PublishedAt = item.PublishedAt
+		}
+		if client.embedChapters {
+			metadataSource.Chapters = item.Chapters
+		}
+		metadataFF := pipeline.FormatFFMetadata(metadataSource)
+		if err := client.muxer.EmbedMetadata(ctx, outputPath, outputPath, metadataFF); err != nil {
 			emitError(settings.observer, rawURL, item.ID, err)
 			return nil, normalizeCanceled(err, item.Extractor, rawURL)
 		}
@@ -878,6 +989,67 @@ func (client *Client) downloadSubtitles(ctx context.Context, item *media.Media, 
 		written = append(written, subtitlePath)
 	}
 	return written, nil
+}
+
+func (client *Client) applyClientHeaders(formatValue media.Format) media.Format {
+	if len(client.headers) == 0 {
+		return formatValue
+	}
+	copied := formatValue.Clone()
+	existing := make(map[string]struct{}, len(copied.Headers))
+	for _, header := range copied.Headers {
+		existing[strings.ToLower(header.Name)] = struct{}{}
+	}
+	for _, header := range client.headers {
+		if _, present := existing[strings.ToLower(header.Name)]; !present {
+			copied.Headers = append(copied.Headers, header)
+		}
+	}
+	return copied
+}
+
+func (client *Client) downloaderMaxRetries() int {
+	if !client.hasMaxRetries {
+		return 0
+	}
+	if client.maxRetries == 0 {
+		return 1
+	}
+	return client.maxRetries
+}
+
+type rateLimitedDownloader struct {
+	inner          downloader.Downloader
+	bytesPerSecond int64
+}
+
+func (wrapped rateLimitedDownloader) Name() string                { return wrapped.inner.Name() }
+func (wrapped rateLimitedDownloader) Protocols() []media.Protocol { return wrapped.inner.Protocols() }
+func (wrapped rateLimitedDownloader) Capabilities() media.Capabilities {
+	return wrapped.inner.Capabilities()
+}
+func (wrapped rateLimitedDownloader) Open(ctx context.Context, request downloader.Request) (downloader.StreamReader, error) {
+	stream, err := wrapped.inner.Open(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return &rateLimitedStreamReader{
+		StreamReader: stream,
+		limited:      newRateLimitedReader(ctx, stream, wrapped.bytesPerSecond),
+	}, nil
+}
+
+type rateLimitedStreamReader struct {
+	downloader.StreamReader
+	limited io.ReadCloser
+}
+
+func (reader *rateLimitedStreamReader) Read(buffer []byte) (int, error) {
+	return reader.limited.Read(buffer)
+}
+
+func (reader *rateLimitedStreamReader) Close() error {
+	return reader.limited.Close()
 }
 
 func closeReaders(readers []downloader.StreamReader) {

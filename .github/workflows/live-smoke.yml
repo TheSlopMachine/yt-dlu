@@ -13,9 +13,9 @@ on:
         default: './...'
         type: string
       timeout:
-        description: 'Per-package go test timeout (for example 5m, 10m)'
+        description: 'Per-package go test timeout (for example 10m, 15m)'
         required: false
-        default: '5m'
+        default: '15m'
         type: string
 
 permissions: {}
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -39,14 +39,21 @@ jobs:
       - name: Setup Go
         uses: ./.github/actions/setup-go
 
+      - name: Ensure ffmpeg and ffprobe
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
       - name: Run live smoke tests
         env:
           PACKAGES: ${{ inputs.packages || './...' }}
-          TEST_TIMEOUT: ${{ inputs.timeout || '5m' }}
+          TEST_TIMEOUT: ${{ inputs.timeout || '15m' }}
         run: |
           set -euo pipefail
           read -r -a package_list <<< "$PACKAGES"
-          go test -tags live -count=1 -timeout "$TEST_TIMEOUT" "${package_list[@]}"
+          go test -tags live -count=1 -v -timeout "$TEST_TIMEOUT" "${package_list[@]}"
 
       - name: Report summary
         if: always()

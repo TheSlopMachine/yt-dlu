@@ -530,3 +530,73 @@ func TestResponseSizeLimitAndRedactedLogging(test *testing.T) {
 		test.Fatalf("expected redacted log entry, got %+v", entries)
 	}
 }
+
+func TestDefaultTransportNoEnvProxyAndOptIn(test *testing.T) {
+	defaultTransport := DefaultHTTPTransport(false)
+	if defaultTransport.Proxy != nil {
+		test.Fatalf("default library transport must keep Proxy nil")
+	}
+
+	options := Options{}
+	WithEnvironmentProxy(true)(&options)
+	if !options.UseEnvironmentProxy {
+		test.Fatalf("expected UseEnvironmentProxy enabled")
+	}
+	client, err := New(options)
+	if err != nil {
+		test.Fatalf("New with env proxy failed: %v", err)
+	}
+	defer client.CloseIdleConnections()
+	underlying, ok := client.(*clientTransport)
+	if !ok || underlying.base.Proxy == nil {
+		test.Fatalf("expected http.ProxyFromEnvironment attached when opted in")
+	}
+}
+
+func TestRateLimiterHonorsRetryAfter(test *testing.T) {
+	now := time.Unix(2000, 0)
+	nowFunc := func() time.Time { return now }
+
+	calls := 0
+	limited := WithRateLimiter(RateLimitPolicy{RequestsPerSecond: 100, Burst: 10}, nowFunc)(
+		DoerFunc(func(_ *http.Request) (*http.Response, error) {
+			calls++
+			header := make(http.Header)
+			if calls == 1 {
+				header.Set("Retry-After", "5")
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     header,
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader("ok")),
+			}, nil
+		}),
+	)
+
+	request, _ := http.NewRequest(http.MethodGet, "https://retry-after.example/item", nil)
+	first, err := limited.Do(request)
+	if err != nil || first.StatusCode != http.StatusTooManyRequests {
+		test.Fatalf("first call unexpected: response=%v err=%v", first, err)
+	}
+
+	// Second call while Retry-After window is active must wait and honor ctx cancel.
+	canceledCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	secondRequest, _ := http.NewRequestWithContext(canceledCtx, http.MethodGet, "https://retry-after.example/item", nil)
+	_, err = limited.Do(secondRequest)
+	if !errors.Is(err, media.ErrCanceled) {
+		test.Fatalf("expected ErrCanceled during Retry-After backoff, got %v", err)
+	}
+
+	// Once Retry-After elapses, request succeeds immediately.
+	now = now.Add(6 * time.Second)
+	third, err := limited.Do(request)
+	if err != nil || third.StatusCode != http.StatusOK {
+		test.Fatalf("expected 200 after Retry-After elapsed, got response=%v err=%v", third, err)
+	}
+}

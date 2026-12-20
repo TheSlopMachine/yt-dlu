@@ -3,11 +3,14 @@ package cli
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -118,17 +121,27 @@ func (runtime *commandRuntime) runDoctor(ctx context.Context, current *lifecycle
 	// JavaScript runtime check.
 	checks = append(checks, probeJSRuntime(runtime.settings.JSRuntime.From(values)))
 
-	// Directories check.
+	// Directories and free disk space check.
 	layout := current.Layout()
 	var dirProblems []string
+	var probeSpacePath string
 	for _, base := range []directories.Base{directories.Configuration, directories.Cache, directories.State} {
 		dirPath, err := layout.Directory(base)
 		if err != nil {
 			dirProblems = append(dirProblems, fmt.Sprintf("%s: %v", base, err))
 			continue
 		}
-		if info, statErr := os.Stat(dirPath); statErr == nil && !info.IsDir() {
-			dirProblems = append(dirProblems, fmt.Sprintf("%s is not a directory", dirPath))
+		if base == directories.Cache {
+			if configuredCache := runtime.settings.CacheDir.From(values); configuredCache != "" {
+				dirPath = configuredCache
+			}
+		}
+		if err := probeDirectoryWritable(dirPath); err != nil {
+			dirProblems = append(dirProblems, fmt.Sprintf("%s: %v", dirPath, err))
+			continue
+		}
+		if probeSpacePath == "" {
+			probeSpacePath = nearestExistingDirectory(dirPath)
 		}
 	}
 	if len(dirProblems) > 0 {
@@ -140,14 +153,35 @@ func (runtime *commandRuntime) runDoctor(ctx context.Context, current *lifecycle
 		})
 		exitCode = MergeBatchExitCode(exitCode, ExitGeneral)
 	} else {
+		detail := "configuration, cache, state writable"
+		status := "ok"
+		hint := ""
+		if probeSpacePath != "" {
+			if freeBytes, diskErr := freeDiskBytes(probeSpacePath); diskErr == nil {
+				detail = fmt.Sprintf("configuration, cache, state writable (%s free)", formatBytesIEC(int64(freeBytes)))
+				if freeBytes < 1<<30 {
+					status = "warn"
+					hint = "Free disk space is below 1 GiB"
+				}
+			}
+		}
 		checks = append(checks, doctorCheck{
 			Name:   "directories",
-			Status: "ok",
-			Detail: "configuration, cache, state accessible",
+			Status: status,
+			Detail: detail,
+			Hint:   hint,
 		})
 	}
 
-	// Proxy check.
+	// Download archive check.
+	if archivePath := runtime.settings.ArchiveFile.From(values); archivePath != "" {
+		if expanded, expandErr := directories.ExpandPath(archivePath); expandErr == nil {
+			archivePath = expanded
+		}
+		checks = append(checks, probeArchivePath(archivePath))
+	}
+
+	// Proxy check (plus TCP handshake when --network is set).
 	proxyValue := runtime.settings.ProxyURL.From(values)
 	if proxyValue == "" {
 		checks = append(checks, doctorCheck{
@@ -163,6 +197,24 @@ func (runtime *commandRuntime) runDoctor(ctx context.Context, current *lifecycle
 			Hint:   "Use http://, https://, socks5://, or socks5h:// URL syntax",
 		})
 		exitCode = MergeBatchExitCode(exitCode, ExitGeneral)
+	} else if checkNetwork {
+		address := proxyDialAddress(parsed)
+		connection, dialErr := net.DialTimeout("tcp", address, 5*time.Second)
+		if dialErr != nil {
+			checks = append(checks, doctorCheck{
+				Name:   "proxy",
+				Status: "warn",
+				Detail: fmt.Sprintf("unreachable (%s://%s): %v", parsed.Scheme, parsed.Host, dialErr),
+				Hint:   "Verify proxy host, port, and network connectivity",
+			})
+		} else {
+			_ = connection.Close()
+			checks = append(checks, doctorCheck{
+				Name:   "proxy",
+				Status: "ok",
+				Detail: fmt.Sprintf("reachable (%s://%s)", parsed.Scheme, parsed.Host),
+			})
+		}
 	} else {
 		checks = append(checks, doctorCheck{
 			Name:   "proxy",
@@ -248,5 +300,110 @@ func probeJSRuntime(preference string) doctorCheck {
 		Status: "warn",
 		Detail: "none found (deno, node, quickjs, bun)",
 		Hint:   "Install deno or node for sites that require JavaScript challenges",
+	}
+}
+
+func nearestExistingDirectory(path string) string {
+	candidate := filepath.Clean(path)
+	for {
+		info, err := os.Stat(candidate)
+		if err == nil && info.IsDir() {
+			return candidate
+		}
+		parent := filepath.Dir(candidate)
+		if parent == candidate {
+			return ""
+		}
+		candidate = parent
+	}
+}
+
+func probeDirectoryWritable(dirPath string) error {
+	if info, err := os.Stat(dirPath); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("not a directory")
+		}
+		return probeWriteTempFile(dirPath)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	parent := nearestExistingDirectory(dirPath)
+	if parent == "" {
+		return fmt.Errorf("no writable parent directory found")
+	}
+	return probeWriteTempFile(parent)
+}
+
+func probeWriteTempFile(dirPath string) error {
+	file, err := os.CreateTemp(dirPath, ".yt-dlu-doctor-*")
+	if err != nil {
+		return fmt.Errorf("not writable: %w", err)
+	}
+	name := file.Name()
+	_ = file.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
+func probeArchivePath(archivePath string) doctorCheck {
+	info, err := os.Stat(archivePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if dirErr := probeDirectoryWritable(filepath.Dir(archivePath)); dirErr != nil {
+				return doctorCheck{
+					Name:   "archive",
+					Status: "warn",
+					Detail: fmt.Sprintf("%s (parent not writable: %v)", archivePath, dirErr),
+					Hint:   "Choose a writable path for YT_DLU_ARCHIVE_FILE",
+				}
+			}
+			return doctorCheck{
+				Name:   "archive",
+				Status: "ok",
+				Detail: fmt.Sprintf("%s (will be created on first download)", archivePath),
+			}
+		}
+		return doctorCheck{
+			Name:   "archive",
+			Status: "warn",
+			Detail: fmt.Sprintf("%s (%v)", archivePath, err),
+		}
+	}
+	if info.IsDir() {
+		return doctorCheck{
+			Name:   "archive",
+			Status: "fail",
+			Detail: fmt.Sprintf("%s is a directory", archivePath),
+			Hint:   "Set YT_DLU_ARCHIVE_FILE to a file path",
+		}
+	}
+	file, openErr := os.OpenFile(archivePath, os.O_RDWR, 0)
+	if openErr != nil {
+		return doctorCheck{
+			Name:   "archive",
+			Status: "warn",
+			Detail: fmt.Sprintf("%s (not writable: %v)", archivePath, openErr),
+			Hint:   "Check permissions on the archive file",
+		}
+	}
+	_ = file.Close()
+	return doctorCheck{
+		Name:   "archive",
+		Status: "ok",
+		Detail: fmt.Sprintf("%s (%s)", archivePath, formatBytesIEC(info.Size())),
+	}
+}
+
+func proxyDialAddress(parsed *url.URL) string {
+	if parsed.Port() != "" {
+		return parsed.Host
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return net.JoinHostPort(parsed.Hostname(), "443")
+	case "socks5", "socks5h":
+		return net.JoinHostPort(parsed.Hostname(), "1080")
+	default:
+		return net.JoinHostPort(parsed.Hostname(), "80")
 	}
 }
