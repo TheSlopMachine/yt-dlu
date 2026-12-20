@@ -60,7 +60,8 @@ jobs:
           FUZZ_TIME: ${{ inputs.fuzz_time || '60s' }}
         run: |
           set -euo pipefail
-          if ! go test -list "^${TARGET}$" "./${PACKAGE}" | grep -qx "${TARGET}"; then
+          list_output="$(go test -list "^${TARGET}$" "./${PACKAGE}")"
+          if ! grep -qx "${TARGET}" <<<"$list_output"; then
             echo "fuzz: target ${TARGET} not found in ./${PACKAGE}" >&2
             exit 1
           fi

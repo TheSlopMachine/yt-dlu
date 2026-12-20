@@ -2,6 +2,8 @@ name: mutation
 
 # Reusable by release.yml. Callers pass the diff base because inside a called
 # workflow github.event.before does not refer to the previous release tag.
+# Shards packages across parallel jobs (matching llm-router) and caps each
+# shard's memory via cgroup v2 so a runaway mutant cannot kill the runner.
 on:
   push:
     branches:
@@ -63,11 +65,14 @@ on:
 permissions: {}
 
 jobs:
-  mutation:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,55 +80,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup Go
-        uses: ./.github/actions/setup-go
-
-      - name: Check for Go sources
-        id: sources
-        run: |
-          if find . -path './.git' -prune -o -path './docs' -prune -o -name '*.go' -print -quit | grep -q .; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "mutation: skipped (no .go files yet)" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Cache gremlins binary
-        if: steps.sources.outputs.present == 'true'
-        id: gremlins-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/bin/gremlins
-          key: ${{ runner.os }}-gremlins-v0.8.0-go-${{ hashFiles('go.mod') }}
-
-      - name: Install gremlins
-        if: steps.sources.outputs.present == 'true' && steps.gremlins-cache.outputs.cache-hit != 'true'
-        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
-
-      - name: Expose Go bin on PATH
-        if: steps.sources.outputs.present == 'true'
-        run: echo "$HOME/go/bin" >> "$GITHUB_PATH"
-
-      - name: Run mutation tests
-        if: steps.sources.outputs.present == 'true'
+      - name: Split packages into shards
+        id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_BEFORE: ${{ github.event.before }}
           INPUT_BASE: ${{ inputs.base }}
           INPUT_PACKAGES: ${{ inputs.packages }}
-          INPUT_THRESHOLD: ${{ inputs.threshold }}
-          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          SHARDS: '8'
         run: |
           set -euo pipefail
-          # Cap memory at half of runner RAM without swap so an unbounded mutant
-          # loop kills only the test process instead of the runner itself.
-          if [ -f /sys/fs/cgroup/memory.max ]; then
-            limit=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) * 1024 / 2 ))
-            cgroup=/sys/fs/cgroup/mutation
-            sudo mkdir -p "$cgroup"
-            sudo sh -c "echo $limit > $cgroup/memory.max && echo 0 > $cgroup/memory.swap.max && echo $$ > $cgroup/cgroup.procs"
-            echo "mutation tests run in $cgroup with memory.max $(cat "$cgroup/memory.max")"
-          fi
           base_ref="$INPUT_BASE"
           if [ -z "$base_ref" ] && [ "$EVENT_NAME" = "push" ]; then
             base_ref="$EVENT_BEFORE"
@@ -135,28 +101,173 @@ jobs:
               fi
             fi
           fi
+
+          # Default high-value core packages matching docs/design/11-testing-mutation-and-ci.md.
+          default_packages=(
+            ./media
+            ./cache
+            ./template
+            ./format
+            ./transport
+            ./challenge
+            ./extract/html
+            ./extract/jsonpath
+            ./extract/meta
+            ./extract/manifest
+            ./extractor
+            ./downloader
+            ./pipeline
+            ./pipeline/archive
+          )
+
+          declare -a packages=()
+          if [ -n "$base_ref" ]; then
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                *_test.go|*_generated.go|cmd/*|scripts/*|ytdlutest/*|internal/cli/text_*) continue ;;
+              esac
+              [ -f "$file" ] || continue
+              directory="$(dirname "$file")"
+              if [ "$directory" = "." ]; then
+                package="."
+              else
+                package="./${directory#./}"
+              fi
+              if [ -n "$INPUT_PACKAGES" ]; then
+                matched=false
+                for explicit in $INPUT_PACKAGES; do
+                  explicit="${explicit%/}"
+                  if [ "$explicit" = "./..." ] || [ "$explicit" = "..." ] || [ "$explicit" = "$package" ]; then
+                    matched=true
+                    break
+                  fi
+                  case "$explicit" in
+                    */...)
+                      prefix="${explicit%/...}"
+                      if [ "$package" = "$prefix" ] || [[ "$package" == "$prefix"/* ]]; then
+                        matched=true
+                        break
+                      fi
+                      ;;
+                  esac
+                done
+                [ "$matched" = true ] || continue
+              fi
+              packages+=("$package")
+            done < <(git diff --name-only --diff-filter=ACMR "$base_ref" -- '*.go' | sort -u)
+          elif [ -n "$INPUT_PACKAGES" ]; then
+            read -r -a packages <<< "$INPUT_PACKAGES"
+          else
+            for candidate in "${default_packages[@]}"; do
+              if [ -d "$candidate" ]; then
+                packages+=("$candidate")
+              fi
+            done
+          fi
+
+          if [ "${#packages[@]}" -gt 0 ]; then
+            mapfile -t packages < <(printf '%s\n' "${packages[@]}" | sort -u)
+          fi
+
+          shards_json="$(python3 - "$SHARDS" "${packages[@]}" <<'PY'
+          import json, sys
+          limit = max(1, int(sys.argv[1]))
+          packages = [item for item in sys.argv[2:] if item]
+          if not packages:
+              print("[]")
+              sys.exit(0)
+          groups = [[] for _ in range(min(limit, len(packages)))]
+          for index, package in enumerate(packages):
+              groups[index % len(groups)].append(package)
+          print(json.dumps([" ".join(group) for group in groups]))
+          PY
+          )"
+
+          echo "base=$base_ref" >> "$GITHUB_OUTPUT"
+          echo "shards=$shards_json" >> "$GITHUB_OUTPUT"
+          echo "mutation plan (base=${base_ref:-full}): $shards_json" >> "$GITHUB_STEP_SUMMARY"
+
+  shard:
+    name: mutation (${{ matrix.packages }})
+    needs: plan
+    if: needs.plan.outputs.shards != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
+
+      - name: Cache gremlins binary
+        id: gremlins-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/gremlins
+          key: ${{ runner.os }}-gremlins-v0.8.0-go-${{ hashFiles('go.mod') }}
+
+      - name: Install gremlins
+        if: steps.gremlins-cache.outputs.cache-hit != 'true'
+        run: go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.8.0
+
+      - name: Expose Go bin on PATH
+        run: echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      # A mutant can turn a loop into one that allocates without end, faster
+      # than the gremlins timeout. Without a cap it fills the runner's memory
+      # and the runner itself dies. Inside a cgroup capped at half the memory,
+      # with no swap, the kernel kills only the largest process there: the
+      # runaway test, which gremlins then counts as a killed mutant.
+      - name: Run mutation tests
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+          PACKAGES: ${{ matrix.packages }}
+          THRESHOLD: ${{ inputs.threshold }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ -f /sys/fs/cgroup/memory.max ]; then
+            limit=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) * 1024 / 2 ))
+            cgroup=/sys/fs/cgroup/mutation
+            sudo mkdir -p "$cgroup"
+            sudo sh -c "echo $limit > $cgroup/memory.max && echo 0 > $cgroup/memory.swap.max && echo $$ > $cgroup/cgroup.procs"
+            echo "mutation tests run in $cgroup with memory.max $(cat "$cgroup/memory.max")"
+          fi
           make mutation-test \
-            MUTATION_DIFF="$base_ref" \
-            MUTATION_PACKAGES="$INPUT_PACKAGES" \
-            MUTATION_THRESHOLD="$INPUT_THRESHOLD" \
-            MUTATION_DRY_RUN="$INPUT_DRY_RUN" \
+            MUTATION_DIFF="$BASE" \
+            MUTATION_PACKAGES="$PACKAGES" \
+            MUTATION_THRESHOLD="$THRESHOLD" \
+            MUTATION_DRY_RUN="$DRY_RUN" \
             MUTATION_OUTPUT=mutation-report.json
 
       - name: Upload mutation report
-        if: always() && steps.sources.outputs.present == 'true'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutation-report
+          name: mutation-report-${{ strategy.job-index }}
           path: mutation-report.json
           if-no-files-found: ignore
           retention-days: 14
 
       - name: Report summary
-        if: always() && steps.sources.outputs.present == 'true'
+        if: always()
+        env:
+          PACKAGES: ${{ matrix.packages }}
         run: |
           if [ -f mutation-report.json ]; then
             {
-              echo "### Mutation testing (${{ job.status }})"
+              echo "### Mutation testing (${{ job.status }}): $PACKAGES"
               echo ""
               echo "| Metric | Value |"
               echo "|---|---|"
@@ -172,5 +283,5 @@ jobs:
               ' mutation-report.json
             } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "mutation: ${{ job.status }} (no report generated)" >> "$GITHUB_STEP_SUMMARY"
+            echo "mutation ($PACKAGES): ${{ job.status }} (no report generated)" >> "$GITHUB_STEP_SUMMARY"
           fi

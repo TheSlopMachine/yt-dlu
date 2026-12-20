@@ -12,6 +12,7 @@ endif
 
 PLATFORMS ?= windows/amd64 windows/386 windows/arm64 linux/amd64 linux/386 linux/arm64 linux/arm darwin/amd64 darwin/arm64 freebsd/amd64 freebsd/386 freebsd/arm64
 
+MUTATION_DEFAULT_PACKAGES := ./media ./cache ./template ./format ./transport ./challenge ./extract/html ./extract/jsonpath ./extract/meta ./extract/manifest ./extractor ./downloader ./pipeline ./pipeline/archive
 MUTATION_PACKAGES ?=
 MUTATION_DIFF ?=
 MUTATION_DRY_RUN ?=
@@ -105,7 +106,7 @@ else
 	if [ -n "$$MUTATION_PACKAGES" ]; then \
 		gremlins unleash $$flags $$MUTATION_PACKAGES; \
 	else \
-		gremlins unleash $$flags $(PACKAGE); \
+		gremlins unleash $$flags $(MUTATION_DEFAULT_PACKAGES); \
 	fi
 endif
 
